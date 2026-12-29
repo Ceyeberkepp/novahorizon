@@ -23,6 +23,9 @@ interface Tile {
   kind: string; name: string;
   status: 'online' | 'offline' | 'degraded' | 'not-configured' | 'built-in';
   detail: string; launchable: boolean;
+  ssoConfigured?: boolean;
+  latencyMs?: number | null;
+  appVersion?: string | null;
 }
 interface HorizonHome {
   user: { id: string; email: string; displayName: string; role: string };
@@ -81,7 +84,7 @@ export default function HorizonApp() {
   const [novagate, setNovagate] = useState<Record<string, any> | null>(null);
   const [adminConfig, setAdminConfig] = useState<any>(null);
   const [workspaceInput, setWorkspaceInput] = useState('');
-  const [appInputs, setAppInputs] = useState<Record<string, { url: string; health: string }>>({});
+  const [appInputs, setAppInputs] = useState<Record<string, { url: string; health: string; launchPath: string; sso: boolean }>>({});
   const [personEmail, setPersonEmail] = useState('');
   const [personName, setPersonName] = useState('');
   const [personRole, setPersonRole] = useState<'member' | 'admin'>('member');
@@ -133,7 +136,10 @@ export default function HorizonApp() {
         setAdminConfig(cfg);
         setWorkspaceInput(cfg.workspaceName || '');
         setAppInputs(Object.fromEntries((cfg.apps || []).map((a: any) => [
-          a.kind, { url: a.url || '', health: a.health || '/api/health' },
+          a.kind, {
+            url: a.url || '', health: a.health || '/api/health',
+            launchPath: a.launchPath || '', sso: Boolean(a.sso),
+          },
         ])));
       }).catch(() => undefined);
     }
@@ -504,7 +510,12 @@ export default function HorizonApp() {
                           placeholder="https://app.example.com"
                           onChange={(e) => setAppInputs((prev) => ({
                             ...prev,
-                            [app.kind]: { health: prev[app.kind]?.health || '/api/health', url: e.target.value },
+                            [app.kind]: {
+                              health: prev[app.kind]?.health || '/api/health',
+                              launchPath: prev[app.kind]?.launchPath || '',
+                              sso: Boolean(prev[app.kind]?.sso),
+                              url: e.target.value,
+                            },
                           }))} />
                       </label>
                       <label className="hz-field">
@@ -512,7 +523,39 @@ export default function HorizonApp() {
                         <input value={appInputs[app.kind]?.health || '/api/health'}
                           onChange={(e) => setAppInputs((prev) => ({
                             ...prev,
-                            [app.kind]: { url: prev[app.kind]?.url || '', health: e.target.value },
+                            [app.kind]: {
+                              url: prev[app.kind]?.url || '',
+                              launchPath: prev[app.kind]?.launchPath || '',
+                              sso: Boolean(prev[app.kind]?.sso),
+                              health: e.target.value,
+                            },
+                          }))} />
+                      </label>
+                      <label className="hz-field">
+                        <span>{app.name} SSO launch path</span>
+                        <input value={appInputs[app.kind]?.launchPath || ''}
+                          placeholder="/auth/novagate"
+                          onChange={(e) => setAppInputs((prev) => ({
+                            ...prev,
+                            [app.kind]: {
+                              url: prev[app.kind]?.url || '',
+                              health: prev[app.kind]?.health || '/api/health',
+                              sso: Boolean(prev[app.kind]?.sso),
+                              launchPath: e.target.value,
+                            },
+                          }))} />
+                      </label>
+                      <label className="hz-field">
+                        <span>{app.name} uses NovaGate SSO</span>
+                        <input type="checkbox" checked={Boolean(appInputs[app.kind]?.sso)}
+                          onChange={(e) => setAppInputs((prev) => ({
+                            ...prev,
+                            [app.kind]: {
+                              url: prev[app.kind]?.url || '',
+                              health: prev[app.kind]?.health || '/api/health',
+                              launchPath: prev[app.kind]?.launchPath || '',
+                              sso: e.target.checked,
+                            },
                           }))} />
                       </label>
                     </div>
@@ -760,6 +803,17 @@ export default function HorizonApp() {
                 {home.suiteHealth.map((row) => (
                   <div key={row.label} className="hz-health-row">
                     <span>{row.label}</span><span className="hz-muted">{row.value}</span>
+                  </div>
+                ))}
+                {home.tiles.map((tile) => (
+                  <div key={tile.kind} className="hz-health-row">
+                    <span>{tile.name}</span>
+                    <span className="hz-muted">
+                      {tile.status}
+                      {typeof tile.latencyMs === 'number' ? ` · ${tile.latencyMs} ms` : ''}
+                      {tile.appVersion ? ` · v${tile.appVersion}` : ''}
+                      {tile.ssoConfigured ? ' · SSO launch' : ''}
+                    </span>
                   </div>
                 ))}
                 {novagate && (

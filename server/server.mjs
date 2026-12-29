@@ -15,7 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createStore, newId } from './store.mjs';
 
-export const VERSION = '0.2.0';
+export const VERSION = '0.3.0';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -163,7 +163,15 @@ export async function createHorizonServer(options = {}) {
 
   const envAppConfig = (kind) => {
     const key = `HORIZON_APP_${kind.toUpperCase()}`;
-    return { url: env[`${key}_URL`] || '', health: env[`${key}_HEALTH`] || '/api/health' };
+    return {
+      url: env[`${key}_URL`] || '',
+      health: env[`${key}_HEALTH`] || '/api/health',
+      // SSO launch: deep-link path on the app origin where that app
+      // starts its NovaGate OIDC login (e.g. /auth/novagate). Horizon
+      // never mints tokens for suite apps; SSO happens at the app.
+      launchPath: env[`${key}_LAUNCH_PATH`] || '',
+      sso: env[`${key}_SSO`] === '1' || env[`${key}_SSO`] === 'true',
+    };
   };
 
   /** Effective suite config: Settings-saved values win over environment. */
@@ -175,6 +183,8 @@ export async function createHorizonServer(options = {}) {
         config[kind] = {
           url: saved[kind].url || '',
           health: saved[kind].health || '/api/health',
+          launchPath: saved[kind].launchPath || '',
+          sso: Boolean(saved[kind].sso),
           source: saved[kind].url ? 'settings' : 'not-configured',
         };
       } else {
@@ -190,19 +200,80 @@ export async function createHorizonServer(options = {}) {
       || user?.workspaceName || env.HORIZON_WORKSPACE_NAME || null;
   }
 
-  async function probeTile(kind, name, config) {
-    const { url, health } = config[kind];
+  // Tile probes are cached briefly so the dashboard does not hammer
+  // every suite app on each load; ?refresh=1 on home bypasses the cache.
+  const probeCache = new Map(); // kind -> {at, key, tile}
+  const PROBE_CACHE_MS = 15_000;
+
+  async function probeTile(kind, name, config, refresh = false) {
+    const { url, health, sso, launchPath } = config[kind];
+    const base = { kind, name, ssoConfigured: Boolean(sso && launchPath) };
     if (!url) {
-      return { kind, name, status: 'not-configured', detail: 'Not configured on this Horizon instance yet.', launchable: false };
+      return { ...base, status: 'not-configured', detail: 'Not configured on this Horizon instance yet.', launchable: false };
     }
+    const cacheKey = `${url}|${health}|${launchPath || ''}|${sso ? 1 : 0}`;
+    const cached = probeCache.get(kind);
+    if (!refresh && cached && cached.key === cacheKey && Date.now() - cached.at < PROBE_CACHE_MS) {
+      return cached.tile;
+    }
+    const started = Date.now();
+    let tile;
     try {
       const res = await fetchImpl(new URL(health, url), { signal: AbortSignal.timeout(3000) });
-      return res.ok
-        ? { kind, name, status: 'online', detail: 'Reachable and healthy.', launchable: true }
-        : { kind, name, status: 'degraded', detail: `Health check answered HTTP ${res.status}.`, launchable: true };
+      const latencyMs = Date.now() - started;
+      // Read a bounded health body: real app version/status when the
+      // app reports them, never invented when it does not.
+      let appVersion = null; let appStatus = null; let reportedOk = null;
+      try {
+        const text = (await res.text()).slice(0, 8192);
+        const body = JSON.parse(text);
+        if (body && typeof body === 'object') {
+          appVersion = typeof body.version === 'string' ? body.version.slice(0, 40) : null;
+          appStatus = typeof body.status === 'string' ? body.status.slice(0, 40) : null;
+          reportedOk = typeof body.ok === 'boolean' ? body.ok : null;
+        }
+      } catch { /* non-JSON health body: HTTP status is the signal */ }
+      const unhealthy = reportedOk === false
+        || ['unhealthy', 'degraded', 'down', 'error'].includes(String(appStatus || '').toLowerCase());
+      if (res.ok && !unhealthy) {
+        tile = { ...base, status: 'online', detail: `Online · ${latencyMs} ms`, launchable: true,
+          latencyMs, httpStatus: res.status, appVersion, appStatus, checkedAt: new Date().toISOString() };
+      } else {
+        tile = { ...base, status: 'degraded', launchable: true, latencyMs,
+          httpStatus: res.status, appVersion, appStatus, checkedAt: new Date().toISOString(),
+          detail: res.ok
+            ? `Reachable but reporting ${appStatus || 'not ok'}.`
+            : `Health check answered HTTP ${res.status}.` };
+      }
     } catch {
-      return { kind, name, status: 'offline', detail: 'Configured, but not reachable right now.', launchable: true };
+      tile = { ...base, status: 'offline', detail: 'Configured, but not reachable right now.',
+        launchable: true, latencyMs: Date.now() - started, httpStatus: null,
+        appVersion: null, appStatus: null, checkedAt: new Date().toISOString() };
     }
+    probeCache.set(kind, { at: Date.now(), key: cacheKey, tile });
+    return tile;
+  }
+
+  // Live NovaCloud link probe (infrastructure Horizon runs on; the
+  // console itself stays separate and is never linked as a tile).
+  async function probeNovaCloud(refresh = false) {
+    if (!env.NOVACLOUD_URL) return { configured: false, reachable: false, latencyMs: null };
+    const cached = probeCache.get('__novacloud');
+    if (!refresh && cached && cached.key === env.NOVACLOUD_URL
+      && Date.now() - cached.at < PROBE_CACHE_MS) return cached.tile;
+    const started = Date.now();
+    let result;
+    try {
+      const res = await fetchImpl(new URL('/api/health', env.NOVACLOUD_URL),
+        { signal: AbortSignal.timeout(3000) });
+      result = { configured: true, reachable: res.ok, httpStatus: res.status,
+        latencyMs: Date.now() - started, checkedAt: new Date().toISOString() };
+    } catch {
+      result = { configured: true, reachable: false, httpStatus: null,
+        latencyMs: Date.now() - started, checkedAt: new Date().toISOString() };
+    }
+    probeCache.set('__novacloud', { at: Date.now(), key: env.NOVACLOUD_URL, tile: result });
+    return result;
   }
 
   const novagate = {
@@ -495,8 +566,12 @@ export async function createHorizonServer(options = {}) {
         }
 
         if (route === 'GET /api/horizon/home') {
+          const refresh = url.searchParams.get('refresh') === '1';
           const config = await suiteConfig();
-          const tiles = await Promise.all(SUITE_APPS.map(([k, n]) => probeTile(k, n, config)));
+          const [tiles, novaCloud] = await Promise.all([
+            Promise.all(SUITE_APPS.map(([k, n]) => probeTile(k, n, config, refresh))),
+            probeNovaCloud(refresh),
+          ]);
           const online = tiles.filter((t) => t.status === 'online').length;
           const configured = tiles.filter((t) => t.status !== 'not-configured').length;
           const needsAttention = [];
@@ -509,6 +584,13 @@ export async function createHorizonServer(options = {}) {
           if (user.role === 'admin' && configured === 0) {
             needsAttention.push({ severity: 'medium', title: 'Finish suite setup', detail: 'Connect your Nova apps in Settings so their tiles go live.' });
           }
+          if (novaCloud.configured && !novaCloud.reachable) {
+            needsAttention.push({ severity: 'high', title: 'NovaCloud needs attention', detail: 'Horizon is linked to NovaCloud but its health check is not answering.' });
+          }
+          const ssoReady = tiles.filter((t) => t.status !== 'not-configured' && t.ssoConfigured).length;
+          if (user.role === 'admin' && novagate.configured && configured > 0 && ssoReady < configured) {
+            needsAttention.push({ severity: 'medium', title: 'Finish SSO launch setup', detail: `${configured - ssoReady} configured app(s) have no NovaGate SSO launch path yet. Set each app's SSO launch path in Settings.` });
+          }
           return send(res, 200, {
             user: publicUser(user),
             workspaceName: await workspaceNameFor(user),
@@ -517,14 +599,22 @@ export async function createHorizonServer(options = {}) {
             suiteHealth: [
               { label: 'Apps online', value: `${online} of ${configured} configured` },
               { label: 'Apps configured', value: `${configured} of ${tiles.length}` },
+              { label: 'SSO launch', value: `${ssoReady} of ${configured} configured apps` },
               { label: 'NovaGate SSO', value: novagate.configured ? 'Configured' : 'Not configured' },
+              { label: 'NovaCloud link', value: !novaCloud.configured ? 'Not linked'
+                : novaCloud.reachable ? `Reachable · ${novaCloud.latencyMs} ms` : 'Unreachable' },
               { label: 'Storage', value: store.kind === 'postgresql' ? 'PostgreSQL' : 'Local file (configure PostgreSQL)' },
             ],
             infrastructure: {
               label: 'NovaCloud',
-              detail: env.NOVACLOUD_URL
-                ? 'Nova Horizon is running on NovaCloud infrastructure; the infrastructure console stays separate.'
-                : 'NovaCloud is not linked to this Horizon instance yet (set NOVACLOUD_URL).',
+              configured: novaCloud.configured,
+              reachable: novaCloud.reachable,
+              latencyMs: novaCloud.latencyMs,
+              detail: !novaCloud.configured
+                ? 'NovaCloud is not linked to this Horizon instance yet (set NOVACLOUD_URL).'
+                : novaCloud.reachable
+                  ? 'Nova Horizon is running on NovaCloud infrastructure; the infrastructure console stays separate.'
+                  : 'Linked to NovaCloud, but its health check is not answering right now.',
             },
             termsAccepted: user.termsVersion === TERMS.version,
           });
@@ -535,10 +625,20 @@ export async function createHorizonServer(options = {}) {
           const kind = launchMatch[1];
           const app = SUITE_APPS.find(([k]) => k === kind);
           if (!app) return send(res, 404, { error: 'Unknown Nova app.' });
-          const { url: appUrl } = (await suiteConfig())[kind];
+          const { url: appUrl, launchPath, sso } = (await suiteConfig())[kind];
           if (!appUrl) return send(res, 501, { error: `${app[1]} is not configured on this Horizon instance yet.` });
-          await activity(user, 'launch', `Opened ${app[1]}`, appUrl);
-          return send(res, 200, { url: appUrl });
+          // SSO launch deep-links to the app's own NovaGate login start;
+          // Horizon mints no tokens for suite apps. Without an SSO
+          // launch path this is a plain direct launch, said plainly.
+          const launchUrl = launchPath ? new URL(launchPath, appUrl).toString() : appUrl;
+          const mode = sso && launchPath ? 'sso' : 'direct';
+          await activity(user, 'launch', `Opened ${app[1]} (${mode})`, launchUrl);
+          return send(res, 200, {
+            url: launchUrl, mode,
+            note: mode === 'sso'
+              ? `Opening ${app[1]} through NovaGate SSO.`
+              : `${app[1]} has no SSO launch path configured yet; opening it directly.`,
+          });
         }
 
         // --- Admin full setup: suite apps, workspace, people. Settings
@@ -590,7 +690,12 @@ export async function createHorizonServer(options = {}) {
             if (!health.startsWith('/') || /\s/.test(health)) {
               return send(res, 400, { error: `${kind} health path must start with / and contain no spaces.` });
             }
-            saved[kind] = { url: appUrl, health };
+            const launchPath = String(value?.launchPath || '').trim();
+            if (launchPath && (!launchPath.startsWith('/') || launchPath.startsWith('//')
+              || /[\s\\]/.test(launchPath))) {
+              return send(res, 400, { error: `${kind} SSO launch path must be a path on the app (starting with /, no spaces).` });
+            }
+            saved[kind] = { url: appUrl, health, launchPath, sso: Boolean(value?.sso) };
           }
           await store.setSetting('suiteApps', saved);
           await activity(user, 'setup', 'Suite app configuration saved',

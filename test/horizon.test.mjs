@@ -280,3 +280,92 @@ test('PostgreSQL settings, token lookup and disabled run real SQL (pg-mem)', asy
   assert.equal((await store.getUserById(user.id)).disabled, true);
   assert.equal((await store.listUsers()).length, 1);
 });
+
+test('v0.3 suite integration: deep probes, cache, SSO launch, NovaCloud link', async (t) => {
+  let healthHits = 0;
+  const appServer = createServer((req, res) => {
+    healthHits += 1;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (req.url === '/crm-health') {
+      res.end(JSON.stringify({ ok: false, status: 'degraded', version: '1.2.3' }));
+    } else {
+      res.end(JSON.stringify({ ok: true, status: 'healthy', version: '9.9.9' }));
+    }
+  });
+  await new Promise((r) => appServer.listen(0, r));
+  t.after(() => appServer.close());
+  const appUrl = `http://127.0.0.1:${appServer.address().port}`;
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'horizon-'));
+  const store = new JsonStore(path.join(dir, 'horizon.json'));
+  await store.init();
+  const { server, base } = await start({
+    store,
+    env: {
+      SESSION_SECRET: 'test-secret',
+      HORIZON_APP_HORUS_URL: appUrl,
+      HORIZON_APP_NEXUSCRM_URL: appUrl,
+      HORIZON_APP_NEXUSCRM_HEALTH: '/crm-health',
+      NOVACLOUD_URL: 'http://127.0.0.1:1',
+      NOVAGATE_ISSUER: 'http://127.0.0.1:2',
+      NOVAGATE_CLIENT_ID: 'nova-horizon',
+    },
+  });
+  t.after(() => server.close());
+
+  let res = await fetch(`${base}/api/setup`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'admin@example.com', password: 'long-password-1', displayName: 'Admin' }),
+  });
+  assert.equal(res.status, 201);
+  const cookie = res.headers.get('set-cookie').split(';')[0];
+
+  res = await fetch(`${base}/api/horizon/home`, { headers: { cookie } });
+  let body = await res.json();
+  const horus = body.tiles.find((x) => x.kind === 'horus');
+  assert.equal(horus.status, 'online');
+  assert.equal(typeof horus.latencyMs, 'number');
+  assert.equal(horus.appVersion, '9.9.9');
+  assert.match(horus.detail, /Online/);
+  const crm = body.tiles.find((x) => x.kind === 'nexuscrm');
+  assert.equal(crm.status, 'degraded');
+  assert.equal(crm.appVersion, '1.2.3');
+  assert.equal(body.infrastructure.configured, true);
+  assert.equal(body.infrastructure.reachable, false);
+  assert.ok(body.needsAttention.some((x) => x.title === 'NovaCloud needs attention'));
+  assert.ok(body.needsAttention.some((x) => x.title === 'Finish SSO launch setup'));
+  assert.ok(body.suiteHealth.some((x) => x.label === 'SSO launch' && x.value.startsWith('0 of 2')));
+  assert.ok(!JSON.stringify(body.tiles.map((x) => x.detail)).includes(VERSION));
+
+  // Probe cache: second load does not re-hit suite apps; refresh does.
+  const hitsAfterFirst = healthHits;
+  await fetch(`${base}/api/horizon/home`, { headers: { cookie } });
+  assert.equal(healthHits, hitsAfterFirst);
+  await fetch(`${base}/api/horizon/home?refresh=1`, { headers: { cookie } });
+  assert.ok(healthHits > hitsAfterFirst);
+
+  // SSO launch config: saved in Settings, launch deep-links to the
+  // app's own NovaGate login start; Horizon mints no tokens.
+  res = await fetch(`${base}/api/horizon/admin/apps`, {
+    method: 'PUT', headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ apps: { horus: { url: appUrl, health: '/api/health', launchPath: '/auth/novagate', sso: true } } }),
+  });
+  assert.equal(res.status, 200);
+  res = await fetch(`${base}/api/horizon/apps/horus/launch`, { method: 'POST', headers: { cookie } });
+  body = await res.json();
+  assert.equal(body.mode, 'sso');
+  assert.equal(body.url, `${appUrl}/auth/novagate`);
+
+  // Direct launch stays honest when no SSO path is configured.
+  res = await fetch(`${base}/api/horizon/apps/nexuscrm/launch`, { method: 'POST', headers: { cookie } });
+  body = await res.json();
+  assert.equal(body.mode, 'direct');
+  assert.equal(body.url, appUrl);
+
+  // Launch paths cannot escape the app origin.
+  res = await fetch(`${base}/api/horizon/admin/apps`, {
+    method: 'PUT', headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ apps: { horus: { url: appUrl, health: '/api/health', launchPath: '//evil.example.com/x', sso: true } } }),
+  });
+  assert.equal(res.status, 400);
+});

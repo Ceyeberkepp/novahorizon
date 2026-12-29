@@ -54,22 +54,34 @@ See `.env.example`. Highlights:
   relying party, NovaGate inside NovaCloud is the identity provider).
   Register redirect URI `https://<horizon-domain>/api/auth/external/callback`
   in NovaGate. Unconfigured SSO is shown honestly as not configured.
-- `NOVACLOUD_URL` — links this instance to its NovaCloud for the NovaGate
-  status panel.
+- `NOVACLOUD_URL` — links this instance to its NovaCloud: the NovaGate
+  status panel plus a live NovaCloud health probe in Suite health /
+  Needs attention (the infrastructure console itself stays separate and
+  is never a launcher tile).
 - `HORIZON_APP_<APP>_URL` — one per suite tile (Horus, NexusRMM,
   HorusSupport, Nexus CRM, NovaMDM, Nexus Workspace, NovaMail, Nova Sites,
-  LightNas). Tiles probe `<URL>/api/health` for real status; unconfigured
-  tiles say "not configured" — no fake online states.
+  LightNas). Tiles probe `<URL>/api/health` for real status — latency,
+  HTTP status, and the app's own reported version/status when it sends
+  them (a health body reporting not-ok shows degraded even on HTTP 200).
+  Probes are cached 15 seconds (`GET /api/horizon/home?refresh=1`
+  bypasses). Unconfigured tiles say "not configured" — no fake online
+  states. Optional per app: `HORIZON_APP_<APP>_LAUNCH_PATH` (e.g.
+  `/auth/novagate`) + `HORIZON_APP_<APP>_SSO=1` for SSO launch.
 
 ## Full setup in Settings (admin)
 
 An administrator finishes setup in the GUI — no env editing needed after
 first boot:
 
-- **Settings > Suite setup** — workspace name plus each Nova app's address
-  and health path. Saved values persist (PostgreSQL `horizon_settings`, or
-  the JSON fallback) and win over environment bootstrap values; tiles then
-  probe the saved addresses for real status.
+- **Settings > Suite setup** — workspace name plus each Nova app's address,
+  health path, SSO launch path and NovaGate-SSO flag. Saved values persist
+  (PostgreSQL `horizon_settings`, or the JSON fallback) and win over
+  environment bootstrap values; tiles then probe the saved addresses for
+  real status. SSO launch deep-links to the app's own NovaGate login
+  start — Horizon never mints tokens for suite apps, and an app without
+  an SSO launch path launches directly and says so. Suite health shows
+  SSO-launch coverage; Needs attention flags the gap when NovaGate is
+  configured.
 - **Settings > People** — add people (admin/member, temporary password,
   must change at first sign-in), issue one-time 24-hour password reset
   links (only the hash is stored; the link is shown once), and
