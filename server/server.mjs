@@ -1,0 +1,618 @@
+// Nova Horizon — own instance/container, own repo, running ON NovaCloud
+// infrastructure and separate from the NovaCloud infrastructure console.
+// Clients use Horizon as the suite entrance only: one login, app launcher
+// tiles with real probed status, Needs attention / Suite health panels.
+// Design: approved logo concept A, Apple HIG, aligned panels, wordmark on
+// one line, version only in Settings > About. No fake data: unconfigured
+// apps and identity say so plainly.
+import { createServer as httpCreateServer } from 'node:http';
+import {
+  createHash, createHmac, createPublicKey, randomBytes, scryptSync,
+  timingSafeEqual, verify as cryptoVerify,
+} from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createStore, newId } from './store.mjs';
+
+export const VERSION = '0.1.0';
+const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+
+export const TERMS = {
+  version: '2026-12-29',
+  body: [
+    'Nova Horizon Terms and License Conditions',
+    '',
+    'Nova Horizon is proprietary software of Cyverax. Access is granted only',
+    'under a valid license or written authorization. You must not abuse the',
+    'license, share or resell access, bypass license or security controls,',
+    'copy or redistribute the software, or use it to harm others or their',
+    'systems. Misuse or abuse of the license or the product may result in',
+    'suspension or termination of access, and Cyverax will use all available',
+    'legal remedies against abuse or misuse.',
+  ].join('\n'),
+};
+
+// Suite apps shown as launcher tiles. Each is configured by environment
+// (HORIZON_APP_<KIND>_URL, optional _HEALTH path); unconfigured tiles are
+// honest not-configured, never invented online states.
+export const SUITE_APPS = [
+  ['horus', 'Eye of Horus'],
+  ['nexusrmm', 'NexusRMM'],
+  ['horussupport', 'HorusSupport'],
+  ['nexuscrm', 'Nexus CRM'],
+  ['novamdm', 'NovaMDM'],
+  ['workspace', 'Nexus Workspace'],
+  ['novamail', 'NovaMail'],
+  ['sites', 'Nova Sites'],
+  ['lightnas', 'LightNas'],
+];
+
+const b64url = (buf) => Buffer.from(buf).toString('base64url');
+const sha256 = (s) => createHash('sha256').update(String(s)).digest('hex');
+
+export function hashPassword(password) {
+  const salt = randomBytes(16);
+  const hash = scryptSync(String(password), salt, 64);
+  return `scrypt:${salt.toString('hex')}:${hash.toString('hex')}`;
+}
+
+export function verifyPassword(password, stored) {
+  if (!stored || !stored.startsWith('scrypt:')) return false;
+  const [, saltHex, hashHex] = stored.split(':');
+  const expected = Buffer.from(hashHex, 'hex');
+  const actual = scryptSync(String(password), Buffer.from(saltHex, 'hex'), 64);
+  return expected.length === actual.length && timingSafeEqual(expected, actual);
+}
+
+// RFC 6238 TOTP (SHA-1, 30s, 6 digits) — real authenticator codes.
+const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+export function totpSecret() {
+  const bytes = randomBytes(20);
+  let bits = 0; let value = 0; let out = '';
+  for (const b of bytes) {
+    value = (value << 8) | b; bits += 8;
+    while (bits >= 5) { out += B32[(value >>> (bits - 5)) & 31]; bits -= 5; }
+  }
+  if (bits > 0) out += B32[(value << (5 - bits)) & 31];
+  return out;
+}
+
+function base32Decode(s) {
+  let bits = 0; let value = 0; const out = [];
+  for (const ch of String(s).toUpperCase().replace(/=+$/, '')) {
+    const idx = B32.indexOf(ch);
+    if (idx < 0) continue;
+    value = (value << 5) | idx; bits += 5;
+    if (bits >= 8) { out.push((value >>> (bits - 8)) & 255); bits -= 8; }
+  }
+  return Buffer.from(out);
+}
+
+export function totpCode(secret, atMs = Date.now()) {
+  const counter = Math.floor(atMs / 30000);
+  const msg = Buffer.alloc(8);
+  msg.writeBigUInt64BE(BigInt(counter));
+  const digest = createHmac('sha1', base32Decode(secret)).update(msg).digest();
+  const offset = digest[digest.length - 1] & 15;
+  const code = ((digest[offset] & 127) << 24) | (digest[offset + 1] << 16)
+    | (digest[offset + 2] << 8) | digest[offset + 3];
+  return String(code % 1000000).padStart(6, '0');
+}
+
+export function verifyTotp(secret, code, atMs = Date.now()) {
+  if (!secret || !/^\d{6}$/.test(String(code || ''))) return false;
+  return [-30000, 0, 30000].some((d) => totpCode(secret, atMs + d) === String(code));
+}
+
+function publicUser(u) {
+  return {
+    id: u.id, email: u.email, username: u.username || null,
+    displayName: u.displayName, role: u.role,
+    emailVerified: Boolean(u.emailVerified),
+    totpEnabled: Boolean(u.totpEnabled),
+    mustChangePassword: Boolean(u.mustChangePassword),
+  };
+}
+
+export async function createHorizonServer(options = {}) {
+  const env = options.env || process.env;
+  const store = options.store || await createStore(env);
+  const secret = env.SESSION_SECRET || randomBytes(32).toString('hex');
+  const fetchImpl = options.fetchImpl || fetch;
+  const loginAttempts = new Map(); // ip+login -> {count, until}
+
+  const sign = (payload) => {
+    const body = b64url(JSON.stringify(payload));
+    const sig = b64url(createHmac('sha256', secret).update(body).digest());
+    return `${body}.${sig}`;
+  };
+  const unsign = (token) => {
+    if (!token || !token.includes('.')) return null;
+    const [body, sig] = token.split('.');
+    const expected = b64url(createHmac('sha256', secret).update(body).digest());
+    if (sig.length !== expected.length
+      || !timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+    try {
+      const payload = JSON.parse(Buffer.from(body, 'base64url').toString());
+      if (payload.exp && payload.exp < Date.now()) return null;
+      return payload;
+    } catch { return null; }
+  };
+
+  const sessionCookie = (user, extra = '') => {
+    const token = sign({
+      sub: user.id, sv: user.sessionVersion || 1,
+      exp: Date.now() + 7 * 24 * 3600 * 1000, ...JSON.parse(extra || '{}'),
+    });
+    return `horizon_session=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${7 * 24 * 3600}`;
+  };
+
+  async function currentUser(req) {
+    const cookie = req.headers.cookie || '';
+    const match = cookie.match(/horizon_session=([^;]+)/);
+    const payload = match && unsign(decodeURIComponent(match[1]));
+    if (!payload?.sub) return null;
+    const user = await store.getUserById(payload.sub);
+    if (!user || (user.sessionVersion || 1) !== payload.sv) return null;
+    return { user, payload };
+  }
+
+  const appConfig = (kind) => {
+    const key = `HORIZON_APP_${kind.toUpperCase()}`;
+    return { url: env[`${key}_URL`] || '', health: env[`${key}_HEALTH`] || '/api/health' };
+  };
+
+  async function probeTile(kind, name) {
+    const { url, health } = appConfig(kind);
+    if (!url) {
+      return { kind, name, status: 'not-configured', detail: 'Not configured on this Horizon instance yet.', launchable: false };
+    }
+    try {
+      const res = await fetchImpl(new URL(health, url), { signal: AbortSignal.timeout(3000) });
+      return res.ok
+        ? { kind, name, status: 'online', detail: 'Reachable and healthy.', launchable: true }
+        : { kind, name, status: 'degraded', detail: `Health check answered HTTP ${res.status}.`, launchable: true };
+    } catch {
+      return { kind, name, status: 'offline', detail: 'Configured, but not reachable right now.', launchable: true };
+    }
+  }
+
+  const novagate = {
+    issuer: env.NOVAGATE_ISSUER || '',
+    clientId: env.NOVAGATE_CLIENT_ID || '',
+    clientSecret: env.NOVAGATE_CLIENT_SECRET || '',
+    label: env.NOVAGATE_LABEL || 'NovaGate',
+    get configured() { return Boolean(this.issuer && this.clientId); },
+  };
+  let discoveryCache = null;
+  async function discovery() {
+    if (discoveryCache) return discoveryCache;
+    const res = await fetchImpl(`${novagate.issuer.replace(/\/$/, '')}/.well-known/openid-configuration`,
+      { signal: AbortSignal.timeout(5000) });
+    if (!res.ok) throw new Error(`NovaGate discovery answered HTTP ${res.status}`);
+    discoveryCache = await res.json();
+    return discoveryCache;
+  }
+
+  async function activity(user, kind, title, detail = '') {
+    await store.addActivity({
+      id: newId(), userId: user?.id || null, kind, title, detail,
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  function send(res, status, body, headers = {}) {
+    const data = typeof body === 'string' ? body : JSON.stringify(body);
+    res.writeHead(status, {
+      'content-type': typeof body === 'string' ? 'text/html; charset=utf-8' : 'application/json',
+      ...headers,
+    });
+    res.end(data);
+  }
+
+  async function readJson(req) {
+    const chunks = [];
+    for await (const chunk of req) {
+      chunks.push(chunk);
+      if (Buffer.concat(chunks).length > 1024 * 1024) throw new Error('body too large');
+    }
+    if (!chunks.length) return {};
+    return JSON.parse(Buffer.concat(chunks).toString() || '{}');
+  }
+
+  const server = httpCreateServer(async (req, res) => {
+    try {
+      const url = new URL(req.url, 'http://localhost');
+      const route = `${req.method} ${url.pathname}`;
+
+      if (route === 'GET /api/health') {
+        return send(res, 200, { ok: true, product: 'Nova Horizon', store: store.kind });
+      }
+
+      if (route === 'GET /api/auth/config') {
+        return send(res, 200, {
+          setupRequired: (await store.countUsers()) === 0,
+          adminTotpRequired: env.HORIZON_ADMIN_TOTP_REQUIRED === 'true',
+          externalOidc: { configured: novagate.configured, label: novagate.label },
+          store: store.kind,
+        });
+      }
+
+      if (route === 'POST /api/setup') {
+        if ((await store.countUsers()) > 0) {
+          return send(res, 409, { error: 'This Nova Horizon instance is already set up. Sign in instead.' });
+        }
+        const { email, password, displayName } = await readJson(req);
+        if (!email || !String(email).includes('@')) return send(res, 400, { error: 'Enter a valid email address.' });
+        if (!password || String(password).length < 10) return send(res, 400, { error: 'Password must be at least 10 characters.' });
+        const user = await store.createUser({
+          id: newId(), email: String(email).trim().toLowerCase(),
+          username: String(email).split('@')[0].toLowerCase(),
+          displayName: String(displayName || email).trim(), role: 'admin',
+          passwordHash: hashPassword(password), emailVerified: true,
+          workspaceName: env.HORIZON_WORKSPACE_NAME || null,
+          createdAt: new Date().toISOString(),
+        });
+        await activity(user, 'setup', 'Nova Horizon instance set up', user.email);
+        return send(res, 201, { user: publicUser(user) }, { 'set-cookie': sessionCookie(user) });
+      }
+
+      if (route === 'POST /api/auth/login') {
+        const { email, password, totpCode: code } = await readJson(req);
+        const key = `${req.socket.remoteAddress}:${String(email || '').toLowerCase()}`;
+        const attempt = loginAttempts.get(key);
+        if (attempt && attempt.until > Date.now()) {
+          return send(res, 429, { error: 'Too many sign-in attempts. Wait a few minutes and try again.' });
+        }
+        const user = await store.getUserByLogin(email);
+        if (!user || !verifyPassword(password, user.passwordHash)) {
+          const next = { count: (attempt?.count || 0) + 1, until: 0 };
+          if (next.count >= 8) { next.until = Date.now() + 5 * 60 * 1000; next.count = 0; }
+          loginAttempts.set(key, next);
+          return send(res, 401, { error: 'Email or password is incorrect.' });
+        }
+        if (user.totpEnabled && !verifyTotp(user.totpSecret, code)) {
+          return send(res, 401, { error: 'Enter the code from your authenticator app.', code: 'totp_required' });
+        }
+        loginAttempts.delete(key);
+        await activity(user, 'login', 'Signed in', user.email);
+        return send(res, 200, { user: publicUser(user) }, { 'set-cookie': sessionCookie(user) });
+      }
+
+      if (route === 'POST /api/auth/logout') {
+        return send(res, 200, { ok: true },
+          { 'set-cookie': 'horizon_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0' });
+      }
+
+      if (route === 'POST /api/auth/forgot-password') {
+        await readJson(req);
+        // Honest: no mail sender is configured inside Horizon itself.
+        return send(res, 200, {
+          message: 'If that account exists, a reset link can be sent once NovaMail/SMTP is configured for this instance. Ask your administrator to reset it meanwhile.',
+        });
+      }
+
+      if (route === 'POST /api/auth/reset-password') {
+        const { token, newPassword } = await readJson(req);
+        if (!token || !newPassword || String(newPassword).length < 10) {
+          return send(res, 400, { error: 'Reset token and a password of at least 10 characters are required.' });
+        }
+        // Tokens are issued by an administrator/NovaGate flow and stored hashed.
+        const users = store.state?.users;
+        const user = users?.find((u) => u.resetTokenHash === sha256(token)
+          && u.resetExpiresAt && new Date(u.resetExpiresAt) > new Date());
+        if (!user) return send(res, 400, { error: 'That reset link is invalid or expired.' });
+        await store.updateUser(user.id, {
+          passwordHash: hashPassword(newPassword), resetTokenHash: null,
+          resetExpiresAt: null, sessionVersion: (user.sessionVersion || 1) + 1,
+        });
+        return send(res, 200, { message: 'Password updated. Sign in with your new password.' });
+      }
+
+      if (route === 'POST /api/auth/verify-email') {
+        const { token } = await readJson(req);
+        const user = store.state?.users?.find(
+          (u) => token && u.verifyTokenHash === sha256(token));
+        if (!user) return send(res, 400, { error: 'That verification link is invalid.' });
+        await store.updateUser(user.id, { emailVerified: true, verifyTokenHash: null });
+        return send(res, 200, { message: 'Email verified.' });
+      }
+
+      // NovaGate SSO (OIDC authorization code + PKCE). Horizon is the
+      // relying party; NovaGate inside NovaCloud is the identity provider.
+      if (route === 'GET /api/auth/external/start') {
+        if (!novagate.configured) {
+          return send(res, 501, { error: 'NovaGate single sign-on is not configured on this Horizon instance yet.' });
+        }
+        const disc = await discovery();
+        const verifier = b64url(randomBytes(32));
+        const challenge = b64url(createHash('sha256').update(verifier).digest());
+        const state = b64url(randomBytes(16));
+        const redirectUri = env.NOVAGATE_REDIRECT_URI
+          || `${url.protocol}//${req.headers.host}/api/auth/external/callback`;
+        const authUrl = new URL(disc.authorization_endpoint);
+        authUrl.searchParams.set('response_type', 'code');
+        authUrl.searchParams.set('client_id', novagate.clientId);
+        authUrl.searchParams.set('redirect_uri', redirectUri);
+        authUrl.searchParams.set('scope', 'openid profile email');
+        authUrl.searchParams.set('state', state);
+        authUrl.searchParams.set('code_challenge', challenge);
+        authUrl.searchParams.set('code_challenge_method', 'S256');
+        const pending = sign({ pendingOidc: { verifier, state, redirectUri }, exp: Date.now() + 10 * 60 * 1000 });
+        res.writeHead(302, {
+          location: authUrl.toString(),
+          'set-cookie': `horizon_oidc=${pending}; HttpOnly; Path=/; SameSite=Lax; Max-Age=600`,
+        });
+        return res.end();
+      }
+
+      if (route === 'GET /api/auth/external/callback') {
+        if (!novagate.configured) return send(res, 501, { error: 'NovaGate SSO is not configured.' });
+        const cookie = (req.headers.cookie || '').match(/horizon_oidc=([^;]+)/);
+        const pending = cookie && unsign(decodeURIComponent(cookie[1]))?.pendingOidc;
+        if (!pending || pending.state !== url.searchParams.get('state')) {
+          return send(res, 400, { error: 'Single sign-on state did not match. Start again from the sign-in page.' });
+        }
+        const disc = await discovery();
+        const tokenRes = await fetchImpl(disc.token_endpoint, {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            grant_type: 'authorization_code',
+            code: url.searchParams.get('code') || '',
+            redirect_uri: pending.redirectUri,
+            client_id: novagate.clientId,
+            client_secret: novagate.clientSecret,
+            code_verifier: pending.verifier,
+          }),
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!tokenRes.ok) return send(res, 502, { error: 'NovaGate did not complete sign-in.' });
+        const tokens = await tokenRes.json();
+        const claims = await verifyIdToken(tokens.id_token, disc, novagate);
+        const email = String(claims.email || claims.preferred_username || '').toLowerCase();
+        if (!email) return send(res, 502, { error: 'NovaGate did not return an email claim.' });
+        let user = await store.getUserByLogin(email);
+        if (!user) {
+          user = await store.createUser({
+            id: newId(), email, username: email.split('@')[0],
+            displayName: claims.name || email,
+            role: (await store.countUsers()) === 0 ? 'admin' : 'member',
+            passwordHash: null, emailVerified: Boolean(claims.email_verified),
+            workspaceName: env.HORIZON_WORKSPACE_NAME || null,
+            createdAt: new Date().toISOString(),
+          });
+        }
+        await activity(user, 'login', 'Signed in with NovaGate', email);
+        res.writeHead(302, {
+          location: '/',
+          'set-cookie': [sessionCookie(user),
+            'horizon_oidc=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0'],
+        });
+        return res.end();
+      }
+
+      // Everything below requires a Horizon session.
+      const session = await currentUser(req);
+      if (url.pathname.startsWith('/api/')) {
+        if (!session) return send(res, 401, { error: 'Sign in to Nova Horizon.' });
+        const { user } = session;
+
+        if (route === 'GET /api/auth/me') return send(res, 200, { user: publicUser(user) });
+
+        if (route === 'POST /api/auth/change-password') {
+          const { currentPassword, newPassword } = await readJson(req);
+          if (!verifyPassword(currentPassword, user.passwordHash)) {
+            return send(res, 400, { error: 'Current password is incorrect.' });
+          }
+          if (!newPassword || String(newPassword).length < 10) {
+            return send(res, 400, { error: 'New password must be at least 10 characters.' });
+          }
+          const updated = await store.updateUser(user.id, {
+            passwordHash: hashPassword(newPassword), mustChangePassword: false,
+            sessionVersion: (user.sessionVersion || 1) + 1,
+          });
+          await activity(user, 'security', 'Password changed', user.email);
+          return send(res, 200, { ok: true }, { 'set-cookie': sessionCookie(updated) });
+        }
+
+        if (route === 'POST /api/auth/email-verification/request') {
+          await readJson(req);
+          if (user.emailVerified) return send(res, 200, { message: 'Your email is already verified.' });
+          return send(res, 501, {
+            error: 'Email sending is not configured on this Horizon instance yet (NovaMail/SMTP).',
+          });
+        }
+
+        if (route === 'POST /api/auth/totp/enroll') {
+          const { password } = await readJson(req);
+          if (!verifyPassword(password, user.passwordHash)) {
+            return send(res, 400, { error: 'Enter your current password to set up two-factor authentication.' });
+          }
+          const secretValue = totpSecret();
+          await store.updateUser(user.id, { totpSecret: secretValue, totpEnabled: false });
+          return send(res, 200, { secret: secretValue });
+        }
+
+        if (route === 'POST /api/auth/totp/confirm') {
+          const { code } = await readJson(req);
+          if (!verifyTotp(user.totpSecret, code)) {
+            return send(res, 400, { error: 'That code did not match. Check your authenticator app and try again.' });
+          }
+          await store.updateUser(user.id, { totpEnabled: true });
+          await activity(user, 'security', 'Two-factor authentication enabled', user.email);
+          return send(res, 200, { ok: true });
+        }
+
+        if (route === 'POST /api/auth/totp/disable') {
+          const { password, code } = await readJson(req);
+          if (!verifyPassword(password, user.passwordHash) || !verifyTotp(user.totpSecret, code)) {
+            return send(res, 400, { error: 'Password or two-factor code is incorrect.' });
+          }
+          await store.updateUser(user.id, { totpEnabled: false, totpSecret: null });
+          return send(res, 200, { ok: true });
+        }
+
+        if (route === 'POST /api/auth/totp/complete') {
+          const { code } = await readJson(req);
+          if (!user.totpEnabled || !verifyTotp(user.totpSecret, code)) {
+            return send(res, 400, { error: 'That code did not match.' });
+          }
+          return send(res, 200, { ok: true });
+        }
+
+        if (route === 'GET /api/horizon/home') {
+          const tiles = await Promise.all(SUITE_APPS.map(([k, n]) => probeTile(k, n)));
+          const online = tiles.filter((t) => t.status === 'online').length;
+          const configured = tiles.filter((t) => t.status !== 'not-configured').length;
+          const needsAttention = [];
+          if (user.termsVersion !== TERMS.version) {
+            needsAttention.push({ severity: 'medium', title: 'Accept the current terms', detail: 'Review and accept the Nova Horizon terms in Settings.' });
+          }
+          for (const t of tiles.filter((x) => x.status === 'offline' || x.status === 'degraded')) {
+            needsAttention.push({ severity: 'high', title: `${t.name} needs attention`, detail: t.detail });
+          }
+          return send(res, 200, {
+            user: publicUser(user),
+            workspaceName: user.workspaceName || env.HORIZON_WORKSPACE_NAME || null,
+            tagline: 'Endless solutions. Endless support.',
+            tiles, needsAttention,
+            suiteHealth: [
+              { label: 'Apps online', value: `${online} of ${configured} configured` },
+              { label: 'Apps configured', value: `${configured} of ${tiles.length}` },
+              { label: 'NovaGate SSO', value: novagate.configured ? 'Configured' : 'Not configured' },
+              { label: 'Storage', value: store.kind === 'postgresql' ? 'PostgreSQL' : 'Local file (configure PostgreSQL)' },
+            ],
+            infrastructure: {
+              label: 'NovaCloud',
+              detail: env.NOVACLOUD_URL
+                ? 'Nova Horizon is running on NovaCloud infrastructure; the infrastructure console stays separate.'
+                : 'NovaCloud is not linked to this Horizon instance yet (set NOVACLOUD_URL).',
+            },
+            termsAccepted: user.termsVersion === TERMS.version,
+          });
+        }
+
+        const launchMatch = url.pathname.match(/^\/api\/horizon\/apps\/([a-z]+)\/launch$/);
+        if (req.method === 'POST' && launchMatch) {
+          const kind = launchMatch[1];
+          const app = SUITE_APPS.find(([k]) => k === kind);
+          if (!app) return send(res, 404, { error: 'Unknown Nova app.' });
+          const { url: appUrl } = appConfig(kind);
+          if (!appUrl) return send(res, 501, { error: `${app[1]} is not configured on this Horizon instance yet.` });
+          await activity(user, 'launch', `Opened ${app[1]}`, appUrl);
+          return send(res, 200, { url: appUrl });
+        }
+
+        if (route === 'GET /api/horizon/about') {
+          return send(res, 200, {
+            product: 'Nova Horizon', version: VERSION,
+            tagline: 'Endless solutions. Endless support.',
+            note: 'Own instance running on NovaCloud infrastructure, separate from the NovaCloud console. One account for every Nova app, protected by Eye of Horus.',
+          });
+        }
+
+        if (route === 'GET /api/terms/current') return send(res, 200, TERMS);
+
+        if (route === 'POST /api/terms/accept') {
+          const { version } = await readJson(req);
+          if (version !== TERMS.version) return send(res, 400, { error: 'Terms version changed. Reload and review the current terms.' });
+          await store.updateUser(user.id, {
+            termsVersion: TERMS.version, termsAcceptedAt: new Date().toISOString(),
+          });
+          await activity(user, 'terms', 'Accepted terms', TERMS.version);
+          return send(res, 200, { ok: true, version: TERMS.version });
+        }
+
+        if (route === 'GET /api/activity') {
+          const rows = await store.listActivity(50);
+          return send(res, 200, rows.map((r) => ({
+            id: r.id, kind: r.kind, title: r.title, detail: r.detail || '',
+            createdAt: r.createdAt,
+          })));
+        }
+
+        if (route === 'GET /api/novagate/status') {
+          if (!env.NOVACLOUD_URL) {
+            return send(res, 200, {
+              configured: false,
+              note: 'NovaCloud/NovaGate is not linked to this Horizon instance yet (set NOVACLOUD_URL and NOVAGATE_*).',
+              sso: { configured: novagate.configured, label: novagate.label },
+            });
+          }
+          try {
+            const res2 = await fetchImpl(new URL('/api/novagate/status', env.NOVACLOUD_URL),
+              { signal: AbortSignal.timeout(4000) });
+            if (!res2.ok) throw new Error(`HTTP ${res2.status}`);
+            return send(res, 200, await res2.json());
+          } catch (err) {
+            return send(res, 200, {
+              configured: true, reachable: false,
+              note: `NovaCloud NovaGate status could not be read: ${err.message}`,
+              sso: { configured: novagate.configured, label: novagate.label },
+            });
+          }
+        }
+
+        return send(res, 404, { error: 'Not found.' });
+      }
+
+      // Static frontend (built dist) with SPA fallback; /horizon is the
+      // old in-NovaCloud path and redirects to this instance's root.
+      if (url.pathname === '/horizon' || url.pathname.startsWith('/horizon/')) {
+        res.writeHead(302, { location: '/' });
+        return res.end();
+      }
+      const dist = path.join(ROOT, 'dist');
+      const requested = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
+      const filePath = path.join(dist, requested);
+      if (!filePath.startsWith(dist)) return send(res, 400, 'Bad path');
+      try {
+        const data = await readFile(filePath);
+        const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.svg': 'image/svg+xml' };
+        res.writeHead(200, { 'content-type': types[path.extname(filePath)] || 'application/octet-stream' });
+        return res.end(data);
+      } catch {
+        try {
+          const index = await readFile(path.join(dist, 'index.html'));
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+          return res.end(index);
+        } catch {
+          return send(res, 503, 'Nova Horizon frontend is not built yet. Run npm run build.');
+        }
+      }
+    } catch (err) {
+      return send(res, 500, { error: `Nova Horizon error: ${err.message}` });
+    }
+  });
+
+  return { server, store };
+}
+
+async function verifyIdToken(idToken, disc, novagate) {
+  if (!idToken) throw new Error('NovaGate returned no id_token');
+  const [headerB64, payloadB64, signatureB64] = idToken.split('.');
+  const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString());
+  const claims = JSON.parse(Buffer.from(payloadB64, 'base64url').toString());
+  if (claims.exp && claims.exp * 1000 < Date.now()) throw new Error('id_token expired');
+  if (claims.aud !== novagate.clientId) throw new Error('id_token audience mismatch');
+  const jwksRes = await fetch(disc.jwks_uri, { signal: AbortSignal.timeout(5000) });
+  if (!jwksRes.ok) throw new Error('Could not read NovaGate JWKS');
+  const jwks = await jwksRes.json();
+  const jwk = jwks.keys.find((k) => k.kid === header.kid) || jwks.keys[0];
+  if (!jwk) throw new Error('NovaGate JWKS has no signing key');
+  const key = createPublicKey({ key: jwk, format: 'jwk' });
+  const ok = cryptoVerify('RSA-SHA256', Buffer.from(`${headerB64}.${payloadB64}`),
+    key, Buffer.from(signatureB64, 'base64url'));
+  if (!ok) throw new Error('id_token signature did not verify');
+  return claims;
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const port = Number(process.env.PORT || 3000);
+  const { server, store } = await createHorizonServer();
+  server.listen(port, () => {
+    console.log(`Nova Horizon ${VERSION} listening on http://0.0.0.0:${port} (storage: ${store.kind})`);
+  });
+}
