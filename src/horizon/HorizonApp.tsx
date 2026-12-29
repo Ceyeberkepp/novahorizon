@@ -79,6 +79,14 @@ export default function HorizonApp() {
   const [about, setAbout] = useState<Record<string, string> | null>(null);
   const [terms, setTerms] = useState<{ version: string; body: string } | null>(null);
   const [novagate, setNovagate] = useState<Record<string, any> | null>(null);
+  const [adminConfig, setAdminConfig] = useState<any>(null);
+  const [workspaceInput, setWorkspaceInput] = useState('');
+  const [appInputs, setAppInputs] = useState<Record<string, { url: string; health: string }>>({});
+  const [personEmail, setPersonEmail] = useState('');
+  const [personName, setPersonName] = useState('');
+  const [personRole, setPersonRole] = useState<'member' | 'admin'>('member');
+  const [personPassword, setPersonPassword] = useState('');
+  const [resetLink, setResetLink] = useState('');
 
   const loadHome = useCallback(async () => {
     const res = await fetch('/api/horizon/home');
@@ -118,6 +126,15 @@ export default function HorizonApp() {
       fetch('/api/terms/current').then(async (r) => { if (r.ok) setTerms(await r.json()); }).catch(() => undefined);
       fetch('/api/auth/me').then(async (r) => {
         if (r.ok) setSecurity((await r.json()).user);
+      }).catch(() => undefined);
+      fetch('/api/horizon/admin/config').then(async (r) => {
+        if (!r.ok) { setAdminConfig(null); return; }
+        const cfg = await r.json();
+        setAdminConfig(cfg);
+        setWorkspaceInput(cfg.workspaceName || '');
+        setAppInputs(Object.fromEntries((cfg.apps || []).map((a: any) => [
+          a.kind, { url: a.url || '', health: a.health || '/api/health' },
+        ])));
       }).catch(() => undefined);
     }
   }, [view, authState]);
@@ -233,6 +250,57 @@ export default function HorizonApp() {
         await authPost('/api/auth/change-password', { currentPassword: password, newPassword });
         setNewPassword('');
         setNotice('Password updated.');
+      }
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'That did not work. Please try again.');
+    }
+  };
+
+  const adminRequest = async (path: string, method: string, body: unknown) => {
+    const res = await fetch(path, {
+      method, headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'That did not work. Please try again.');
+    return data;
+  };
+
+  const reloadAdminConfig = async () => {
+    const res = await fetch('/api/horizon/admin/config');
+    if (res.ok) setAdminConfig(await res.json());
+  };
+
+  const adminAction = async (action: string, target?: any) => {
+    setNotice(null);
+    try {
+      if (action === 'save-workspace') {
+        await adminRequest('/api/horizon/admin/workspace', 'PUT', { workspaceName: workspaceInput });
+        setNotice('Workspace name saved.');
+        await loadHome();
+      } else if (action === 'save-apps') {
+        await adminRequest('/api/horizon/admin/apps', 'PUT', { apps: appInputs });
+        setNotice('Suite apps saved. Tiles now probe the saved addresses.');
+        await reloadAdminConfig();
+        await loadHome();
+      } else if (action === 'add-person') {
+        await adminRequest('/api/horizon/admin/users', 'POST', {
+          email: personEmail, displayName: personName,
+          role: personRole, password: personPassword,
+        });
+        setPersonEmail(''); setPersonName(''); setPersonPassword(''); setPersonRole('member');
+        setNotice('Person added. They must change the temporary password at first sign-in.');
+        await reloadAdminConfig();
+      } else if (action === 'reset-link' && target) {
+        const data = await adminRequest(
+          `/api/horizon/admin/users/${target.id}/reset-link`, 'POST', {});
+        setResetLink(`${window.location.origin}${data.resetPath}`);
+        setNotice(`Reset link for ${target.email} (expires in 24 hours, shown once):`);
+      } else if (action === 'toggle-disabled' && target) {
+        await adminRequest(`/api/horizon/admin/users/${target.id}/disabled`, 'POST',
+          { disabled: !target.disabled });
+        setNotice(target.disabled ? `${target.email} enabled.` : `${target.email} disabled and signed out.`);
+        await reloadAdminConfig();
       }
     } catch (err) {
       setNotice(err instanceof Error ? err.message : 'That did not work. Please try again.');
@@ -407,6 +475,112 @@ export default function HorizonApp() {
                 </>
               ) : <p className="hz-muted">Loading…</p>}
             </div>
+            {adminConfig && (
+              <>
+                <div className="hz-panel">
+                  <h2><LayoutGrid size={17} /> Suite setup</h2>
+                  <p className="hz-muted">
+                    Connect each Nova app once. Saved addresses are probed for
+                    real tile status; leave an address empty to keep that app
+                    honestly not configured.
+                  </p>
+                  <label className="hz-field">
+                    <span>Workspace name</span>
+                    <input value={workspaceInput} placeholder="e.g. Acme"
+                      onChange={(e) => setWorkspaceInput(e.target.value)} />
+                  </label>
+                  <div className="hz-security-actions">
+                    <button className="hz-primary hz-primary-inline"
+                      onClick={() => void adminAction('save-workspace')}>
+                      Save workspace
+                    </button>
+                  </div>
+                  {(adminConfig.apps || []).map((app: any) => (
+                    <div key={app.kind}>
+                      <label className="hz-field">
+                        <span>{app.name} address
+                          {app.source === 'environment' ? ' (from environment)' : ''}</span>
+                        <input value={appInputs[app.kind]?.url || ''}
+                          placeholder="https://app.example.com"
+                          onChange={(e) => setAppInputs((prev) => ({
+                            ...prev,
+                            [app.kind]: { health: prev[app.kind]?.health || '/api/health', url: e.target.value },
+                          }))} />
+                      </label>
+                      <label className="hz-field">
+                        <span>{app.name} health path</span>
+                        <input value={appInputs[app.kind]?.health || '/api/health'}
+                          onChange={(e) => setAppInputs((prev) => ({
+                            ...prev,
+                            [app.kind]: { url: prev[app.kind]?.url || '', health: e.target.value },
+                          }))} />
+                      </label>
+                    </div>
+                  ))}
+                  <div className="hz-security-actions">
+                    <button className="hz-primary hz-primary-inline"
+                      onClick={() => void adminAction('save-apps')}>
+                      Save suite apps
+                    </button>
+                  </div>
+                </div>
+                <div className="hz-panel">
+                  <h2><Users size={17} /> People</h2>
+                  {(adminConfig.users || []).map((person: any) => (
+                    <div className="hz-health-row" key={person.id}>
+                      <span>{person.displayName} · {person.email}</span>
+                      <span className="hz-muted">
+                        {person.role}{person.disabled ? ' · disabled' : ''}
+                        {person.termsAccepted ? '' : ' · terms pending'}
+                      </span>
+                      <span className="hz-security-actions">
+                        <button className="hz-link"
+                          onClick={() => void adminAction('reset-link', person)}>
+                          Reset link
+                        </button>
+                        {person.id !== home.user.id && (
+                          <button className="hz-link"
+                            onClick={() => void adminAction('toggle-disabled', person)}>
+                            {person.disabled ? 'Enable' : 'Disable'}
+                          </button>
+                        )}
+                      </span>
+                    </div>
+                  ))}
+                  {resetLink && <p className="hz-muted">{resetLink}</p>}
+                  <label className="hz-field">
+                    <span>New person email</span>
+                    <input value={personEmail} autoComplete="off"
+                      onChange={(e) => setPersonEmail(e.target.value)} />
+                  </label>
+                  <label className="hz-field">
+                    <span>New person name</span>
+                    <input value={personName} autoComplete="off"
+                      onChange={(e) => setPersonName(e.target.value)} />
+                  </label>
+                  <label className="hz-field">
+                    <span>Role</span>
+                    <input value={personRole} list="hz-roles"
+                      onChange={(e) => setPersonRole(e.target.value === 'admin' ? 'admin' : 'member')} />
+                    <datalist id="hz-roles">
+                      <option value="member" />
+                      <option value="admin" />
+                    </datalist>
+                  </label>
+                  <label className="hz-field">
+                    <span>Temporary password (10+ characters)</span>
+                    <input type="password" value={personPassword} autoComplete="new-password"
+                      onChange={(e) => setPersonPassword(e.target.value)} />
+                  </label>
+                  <div className="hz-security-actions">
+                    <button className="hz-primary hz-primary-inline"
+                      onClick={() => void adminAction('add-person')}>
+                      Add person
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
             <div className="hz-panel">
               <h2><ShieldCheck size={17} /> Account security</h2>
               {security ? (

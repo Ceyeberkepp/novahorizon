@@ -141,3 +141,142 @@ test('PostgreSQL store runs its real SQL (pg-mem engine, not a live PG server)',
   const activity = await store.listActivity(10);
   assert.equal(activity[0].title, 'Signed in');
 });
+
+test('admin full setup: suite apps + workspace persist, people managed, member confined', async (t) => {
+  const appServer = createServer((req, res) => {
+    res.writeHead(req.url === '/healthz' ? 200 : 404, { 'content-type': 'application/json' });
+    res.end('{"ok":true}');
+  });
+  await new Promise((r) => appServer.listen(0, r));
+  t.after(() => appServer.close());
+  const crmUrl = `http://127.0.0.1:${appServer.address().port}`;
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'horizon-admin-'));
+  const store = new JsonStore(path.join(dir, 'horizon.json'));
+  await store.init();
+  const { server, base } = await start({ store, env: { SESSION_SECRET: 'test-secret' } });
+  t.after(() => server.close());
+  const json = (method, cookie, body) => ({
+    method, headers: { cookie, 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+
+  let res = await fetch(`${base}/api/setup`, json('POST', '', {
+    email: 'admin@example.com', password: 'long-password-1', displayName: 'Admin',
+  }));
+  assert.equal(res.status, 201);
+  const adminCookie = res.headers.get('set-cookie').split(';')[0];
+
+  // No apps configured yet: admin gets a finish-setup attention item.
+  res = await fetch(`${base}/api/horizon/home`, { headers: { cookie: adminCookie } });
+  let body = await res.json();
+  assert.ok(body.needsAttention.some((x) => x.title === 'Finish suite setup'));
+  assert.ok(!JSON.stringify(body).includes(VERSION), 'still no version on dashboard');
+
+  // Configure CRM in Settings (persisted) with a custom health path.
+  res = await fetch(`${base}/api/horizon/admin/apps`, json('PUT', adminCookie, {
+    apps: { nexuscrm: { url: crmUrl, health: '/healthz' }, novamail: { url: 'not a url' } },
+  }));
+  assert.equal(res.status, 400, 'invalid URL rejected, nothing saved');
+  res = await fetch(`${base}/api/horizon/admin/apps`, json('PUT', adminCookie, {
+    apps: { nexuscrm: { url: crmUrl, health: '/healthz' } },
+  }));
+  assert.equal(res.status, 200);
+  res = await fetch(`${base}/api/horizon/admin/workspace`, json('PUT', adminCookie, {
+    workspaceName: 'Acme',
+  }));
+  assert.equal(res.status, 200);
+
+  res = await fetch(`${base}/api/horizon/home`, { headers: { cookie: adminCookie } });
+  body = await res.json();
+  assert.equal(body.workspaceName, 'Acme');
+  assert.equal(body.tiles.find((x) => x.kind === 'nexuscrm').status, 'online');
+  assert.ok(!body.needsAttention.some((x) => x.title === 'Finish suite setup'));
+
+  // Persisted across a fresh store read of the same file.
+  const reopened = new JsonStore(path.join(dir, 'horizon.json'));
+  await reopened.init();
+  assert.equal((await reopened.getSetting('suiteApps')).nexuscrm.url, crmUrl);
+  assert.equal(await reopened.getSetting('workspaceName'), 'Acme');
+
+  // Add a member; member cannot read or change admin setup.
+  res = await fetch(`${base}/api/horizon/admin/users`, json('POST', adminCookie, {
+    email: 'member@example.com', displayName: 'Member', role: 'member',
+    password: 'temporary-pass-1',
+  }));
+  assert.equal(res.status, 201);
+  const member = (await res.json()).user;
+  assert.equal(member.mustChangePassword, true);
+  res = await fetch(`${base}/api/auth/login`, json('POST', '', {
+    email: 'member@example.com', password: 'temporary-pass-1',
+  }));
+  assert.equal(res.status, 200);
+  const memberCookie = res.headers.get('set-cookie').split(';')[0];
+  res = await fetch(`${base}/api/horizon/admin/config`, { headers: { cookie: memberCookie } });
+  assert.equal(res.status, 403);
+  res = await fetch(`${base}/api/horizon/admin/apps`, json('PUT', memberCookie, { apps: {} }));
+  assert.equal(res.status, 403);
+
+  // Admin issues a one-time reset link; it really resets the password.
+  res = await fetch(`${base}/api/horizon/admin/users/${member.id}/reset-link`,
+    json('POST', adminCookie, {}));
+  assert.equal(res.status, 200);
+  const { resetPath } = await res.json();
+  const token = new URL(resetPath, base).searchParams.get('resetToken');
+  assert.ok(token);
+  res = await fetch(`${base}/api/auth/reset-password`, json('POST', '', {
+    token, newPassword: 'member-new-pass-1',
+  }));
+  assert.equal(res.status, 200);
+  res = await fetch(`${base}/api/auth/reset-password`, json('POST', '', {
+    token, newPassword: 'member-new-pass-2',
+  }));
+  assert.equal(res.status, 400, 'reset link is single-use');
+
+  // Disable signs the member out and blocks login; enable restores it.
+  res = await fetch(`${base}/api/horizon/admin/users/${member.id}/disabled`,
+    json('POST', adminCookie, { disabled: true }));
+  assert.equal(res.status, 200);
+  res = await fetch(`${base}/api/horizon/home`, { headers: { cookie: memberCookie } });
+  assert.equal(res.status, 401);
+  res = await fetch(`${base}/api/auth/login`, json('POST', '', {
+    email: 'member@example.com', password: 'member-new-pass-1',
+  }));
+  assert.equal(res.status, 401);
+  res = await fetch(`${base}/api/horizon/admin/users/${member.id}/disabled`,
+    json('POST', adminCookie, { disabled: false }));
+  assert.equal(res.status, 200);
+  res = await fetch(`${base}/api/auth/login`, json('POST', '', {
+    email: 'member@example.com', password: 'member-new-pass-1',
+  }));
+  assert.equal(res.status, 200);
+
+  // Admin cannot disable themselves.
+  res = await fetch(`${base}/api/horizon/admin/config`, { headers: { cookie: adminCookie } });
+  const admin = (await res.json()).users.find((u) => u.role === 'admin');
+  res = await fetch(`${base}/api/horizon/admin/users/${admin.id}/disabled`,
+    json('POST', adminCookie, { disabled: true }));
+  assert.equal(res.status, 400);
+});
+
+test('PostgreSQL settings, token lookup and disabled run real SQL (pg-mem)', async () => {
+  const { newDb } = await import('pg-mem');
+  const db = newDb();
+  const { Pool } = db.adapters.createPg();
+  const store = new PgStore(new Pool());
+  await store.init();
+  await store.setSetting('suiteApps', { horus: { url: 'https://horus.example.com', health: '/api/health' } });
+  await store.setSetting('suiteApps', { horus: { url: 'https://horus2.example.com', health: '/healthz' } });
+  assert.equal((await store.getSetting('suiteApps')).horus.url, 'https://horus2.example.com');
+  const user = await store.createUser({
+    id: newId(), email: 'pg2@example.com', username: 'pg2',
+    displayName: 'PG Two', role: 'member', passwordHash: 'scrypt:x:y',
+    resetTokenHash: 'hash-abc', createdAt: new Date().toISOString(),
+  });
+  assert.equal(user.disabled, false);
+  assert.equal((await store.getUserByTokenHash('reset', 'hash-abc')).id, user.id);
+  assert.equal(await store.getUserByTokenHash('verify', 'hash-abc'), null);
+  await store.updateUser(user.id, { disabled: true });
+  assert.equal((await store.getUserById(user.id)).disabled, true);
+  assert.equal((await store.listUsers()).length, 1);
+});

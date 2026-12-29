@@ -15,7 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createStore, newId } from './store.mjs';
 
-export const VERSION = '0.1.0';
+export const VERSION = '0.2.0';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -33,9 +33,11 @@ export const TERMS = {
   ].join('\n'),
 };
 
-// Suite apps shown as launcher tiles. Each is configured by environment
-// (HORIZON_APP_<KIND>_URL, optional _HEALTH path); unconfigured tiles are
-// honest not-configured, never invented online states.
+// Suite apps shown as launcher tiles. An admin configures each app in
+// Settings (persisted in horizon_settings); environment
+// (HORIZON_APP_<KIND>_URL, optional _HEALTH path) is the bootstrap fallback
+// until Settings saves a value. Unconfigured tiles are honest
+// not-configured, never invented online states.
 export const SUITE_APPS = [
   ['horus', 'Eye of Horus'],
   ['nexusrmm', 'NexusRMM'],
@@ -112,6 +114,7 @@ function publicUser(u) {
     emailVerified: Boolean(u.emailVerified),
     totpEnabled: Boolean(u.totpEnabled),
     mustChangePassword: Boolean(u.mustChangePassword),
+    disabled: Boolean(u.disabled),
   };
 }
 
@@ -154,17 +157,41 @@ export async function createHorizonServer(options = {}) {
     const payload = match && unsign(decodeURIComponent(match[1]));
     if (!payload?.sub) return null;
     const user = await store.getUserById(payload.sub);
-    if (!user || (user.sessionVersion || 1) !== payload.sv) return null;
+    if (!user || user.disabled || (user.sessionVersion || 1) !== payload.sv) return null;
     return { user, payload };
   }
 
-  const appConfig = (kind) => {
+  const envAppConfig = (kind) => {
     const key = `HORIZON_APP_${kind.toUpperCase()}`;
     return { url: env[`${key}_URL`] || '', health: env[`${key}_HEALTH`] || '/api/health' };
   };
 
-  async function probeTile(kind, name) {
-    const { url, health } = appConfig(kind);
+  /** Effective suite config: Settings-saved values win over environment. */
+  async function suiteConfig() {
+    const saved = (await store.getSetting('suiteApps')) || {};
+    const config = {};
+    for (const [kind] of SUITE_APPS) {
+      if (saved[kind]) {
+        config[kind] = {
+          url: saved[kind].url || '',
+          health: saved[kind].health || '/api/health',
+          source: saved[kind].url ? 'settings' : 'not-configured',
+        };
+      } else {
+        const fromEnv = envAppConfig(kind);
+        config[kind] = { ...fromEnv, source: fromEnv.url ? 'environment' : 'not-configured' };
+      }
+    }
+    return config;
+  }
+
+  async function workspaceNameFor(user) {
+    return (await store.getSetting('workspaceName'))
+      || user?.workspaceName || env.HORIZON_WORKSPACE_NAME || null;
+  }
+
+  async function probeTile(kind, name, config) {
+    const { url, health } = config[kind];
     if (!url) {
       return { kind, name, status: 'not-configured', detail: 'Not configured on this Horizon instance yet.', launchable: false };
     }
@@ -266,7 +293,7 @@ export async function createHorizonServer(options = {}) {
           return send(res, 429, { error: 'Too many sign-in attempts. Wait a few minutes and try again.' });
         }
         const user = await store.getUserByLogin(email);
-        if (!user || !verifyPassword(password, user.passwordHash)) {
+        if (!user || user.disabled || !verifyPassword(password, user.passwordHash)) {
           const next = { count: (attempt?.count || 0) + 1, until: 0 };
           if (next.count >= 8) { next.until = Date.now() + 5 * 60 * 1000; next.count = 0; }
           loginAttempts.set(key, next);
@@ -298,10 +325,12 @@ export async function createHorizonServer(options = {}) {
         if (!token || !newPassword || String(newPassword).length < 10) {
           return send(res, 400, { error: 'Reset token and a password of at least 10 characters are required.' });
         }
-        // Tokens are issued by an administrator/NovaGate flow and stored hashed.
-        const users = store.state?.users;
-        const user = users?.find((u) => u.resetTokenHash === sha256(token)
-          && u.resetExpiresAt && new Date(u.resetExpiresAt) > new Date());
+        // Tokens are issued by an administrator and stored hashed; the
+        // lookup runs in whichever store is configured (PG or JSON).
+        const candidate = await store.getUserByTokenHash('reset', sha256(token));
+        const user = candidate && !candidate.disabled
+          && candidate.resetExpiresAt && new Date(candidate.resetExpiresAt) > new Date()
+          ? candidate : null;
         if (!user) return send(res, 400, { error: 'That reset link is invalid or expired.' });
         await store.updateUser(user.id, {
           passwordHash: hashPassword(newPassword), resetTokenHash: null,
@@ -312,8 +341,8 @@ export async function createHorizonServer(options = {}) {
 
       if (route === 'POST /api/auth/verify-email') {
         const { token } = await readJson(req);
-        const user = store.state?.users?.find(
-          (u) => token && u.verifyTokenHash === sha256(token));
+        const user = token
+          ? await store.getUserByTokenHash('verify', sha256(token)) : null;
         if (!user) return send(res, 400, { error: 'That verification link is invalid.' });
         await store.updateUser(user.id, { emailVerified: true, verifyTokenHash: null });
         return send(res, 200, { message: 'Email verified.' });
@@ -374,6 +403,9 @@ export async function createHorizonServer(options = {}) {
         const email = String(claims.email || claims.preferred_username || '').toLowerCase();
         if (!email) return send(res, 502, { error: 'NovaGate did not return an email claim.' });
         let user = await store.getUserByLogin(email);
+        if (user?.disabled) {
+          return send(res, 403, { error: 'This account is disabled. Ask your administrator.' });
+        }
         if (!user) {
           user = await store.createUser({
             id: newId(), email, username: email.split('@')[0],
@@ -463,7 +495,8 @@ export async function createHorizonServer(options = {}) {
         }
 
         if (route === 'GET /api/horizon/home') {
-          const tiles = await Promise.all(SUITE_APPS.map(([k, n]) => probeTile(k, n)));
+          const config = await suiteConfig();
+          const tiles = await Promise.all(SUITE_APPS.map(([k, n]) => probeTile(k, n, config)));
           const online = tiles.filter((t) => t.status === 'online').length;
           const configured = tiles.filter((t) => t.status !== 'not-configured').length;
           const needsAttention = [];
@@ -473,9 +506,12 @@ export async function createHorizonServer(options = {}) {
           for (const t of tiles.filter((x) => x.status === 'offline' || x.status === 'degraded')) {
             needsAttention.push({ severity: 'high', title: `${t.name} needs attention`, detail: t.detail });
           }
+          if (user.role === 'admin' && configured === 0) {
+            needsAttention.push({ severity: 'medium', title: 'Finish suite setup', detail: 'Connect your Nova apps in Settings so their tiles go live.' });
+          }
           return send(res, 200, {
             user: publicUser(user),
-            workspaceName: user.workspaceName || env.HORIZON_WORKSPACE_NAME || null,
+            workspaceName: await workspaceNameFor(user),
             tagline: 'Endless solutions. Endless support.',
             tiles, needsAttention,
             suiteHealth: [
@@ -499,10 +535,145 @@ export async function createHorizonServer(options = {}) {
           const kind = launchMatch[1];
           const app = SUITE_APPS.find(([k]) => k === kind);
           if (!app) return send(res, 404, { error: 'Unknown Nova app.' });
-          const { url: appUrl } = appConfig(kind);
+          const { url: appUrl } = (await suiteConfig())[kind];
           if (!appUrl) return send(res, 501, { error: `${app[1]} is not configured on this Horizon instance yet.` });
           await activity(user, 'launch', `Opened ${app[1]}`, appUrl);
           return send(res, 200, { url: appUrl });
+        }
+
+        // --- Admin full setup: suite apps, workspace, people. Settings
+        // values persist in the store and win over environment bootstrap.
+        const adminOnly = () => {
+          if (user.role !== 'admin') {
+            send(res, 403, { error: 'Only a Nova Horizon administrator can change setup.' });
+            return false;
+          }
+          return true;
+        };
+
+        if (route === 'GET /api/horizon/admin/config') {
+          if (!adminOnly()) return;
+          const config = await suiteConfig();
+          const users = await store.listUsers();
+          return send(res, 200, {
+            workspaceName: await workspaceNameFor(user),
+            apps: SUITE_APPS.map(([kind, name]) => ({ kind, name, ...config[kind] })),
+            users: users.map((u) => ({
+              ...publicUser(u), createdAt: u.createdAt || null,
+              termsAccepted: u.termsVersion === TERMS.version,
+            })),
+          });
+        }
+
+        if (route === 'PUT /api/horizon/admin/apps') {
+          if (!adminOnly()) return;
+          const { apps } = await readJson(req);
+          if (!apps || typeof apps !== 'object') {
+            return send(res, 400, { error: 'Send the suite app configuration.' });
+          }
+          const saved = { ...((await store.getSetting('suiteApps')) || {}) };
+          for (const [kind, value] of Object.entries(apps)) {
+            if (!SUITE_APPS.some(([k]) => k === kind)) {
+              return send(res, 400, { error: `Unknown Nova app: ${kind}` });
+            }
+            const appUrl = String(value?.url || '').trim();
+            const health = String(value?.health || '/api/health').trim() || '/api/health';
+            if (appUrl) {
+              let parsed;
+              try { parsed = new URL(appUrl); } catch {
+                return send(res, 400, { error: `${kind} URL is not a valid URL.` });
+              }
+              if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) {
+                return send(res, 400, { error: `${kind} URL must be http(s) without embedded credentials.` });
+              }
+            }
+            if (!health.startsWith('/') || /\s/.test(health)) {
+              return send(res, 400, { error: `${kind} health path must start with / and contain no spaces.` });
+            }
+            saved[kind] = { url: appUrl, health };
+          }
+          await store.setSetting('suiteApps', saved);
+          await activity(user, 'setup', 'Suite app configuration saved',
+            Object.entries(saved).filter(([, v]) => v.url).map(([k]) => k).join(', ') || 'none configured');
+          const config = await suiteConfig();
+          return send(res, 200, {
+            ok: true,
+            apps: SUITE_APPS.map(([kind, name]) => ({ kind, name, ...config[kind] })),
+          });
+        }
+
+        if (route === 'PUT /api/horizon/admin/workspace') {
+          if (!adminOnly()) return;
+          const { workspaceName } = await readJson(req);
+          const name = String(workspaceName || '').trim().slice(0, 120);
+          await store.setSetting('workspaceName', name || null);
+          await activity(user, 'setup', 'Workspace name saved', name || '(cleared)');
+          return send(res, 200, { ok: true, workspaceName: name || null });
+        }
+
+        if (route === 'POST /api/horizon/admin/users') {
+          if (!adminOnly()) return;
+          const { email, displayName, role, password } = await readJson(req);
+          const cleanEmail = String(email || '').trim().toLowerCase();
+          if (!cleanEmail.includes('@')) return send(res, 400, { error: 'Enter a valid email address.' });
+          if (!password || String(password).length < 10) {
+            return send(res, 400, { error: 'Temporary password must be at least 10 characters.' });
+          }
+          if (!['admin', 'member'].includes(role || 'member')) {
+            return send(res, 400, { error: 'Role must be admin or member.' });
+          }
+          if (await store.getUserByLogin(cleanEmail)) {
+            return send(res, 409, { error: 'That email already has a Nova Horizon account.' });
+          }
+          const created = await store.createUser({
+            id: newId(), email: cleanEmail,
+            username: cleanEmail.split('@')[0],
+            displayName: String(displayName || cleanEmail).trim(),
+            role: role || 'member',
+            passwordHash: hashPassword(password),
+            emailVerified: false, mustChangePassword: true,
+            workspaceName: await workspaceNameFor(user),
+            createdAt: new Date().toISOString(),
+          });
+          await activity(user, 'setup', 'Person added', `${cleanEmail} (${created.role})`);
+          return send(res, 201, { user: publicUser(created) });
+        }
+
+        const adminUserMatch = url.pathname.match(
+          /^\/api\/horizon\/admin\/users\/([^/]+)\/(reset-link|disabled)$/);
+        if (req.method === 'POST' && adminUserMatch) {
+          if (!adminOnly()) return;
+          const target = await store.getUserById(decodeURIComponent(adminUserMatch[1]));
+          if (!target) return send(res, 404, { error: 'Person not found.' });
+          if (adminUserMatch[2] === 'reset-link') {
+            if (target.disabled) return send(res, 400, { error: 'Enable the account before issuing a reset link.' });
+            const token = b64url(randomBytes(32));
+            const expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+            await store.updateUser(target.id, {
+              resetTokenHash: sha256(token), resetExpiresAt: expiresAt,
+            });
+            await activity(user, 'security', 'Password reset link issued', target.email);
+            // Shown once to the admin; only the hash is stored.
+            return send(res, 200, { resetPath: `/?resetToken=${token}`, expiresAt });
+          }
+          const { disabled } = await readJson(req);
+          if (disabled && target.id === user.id) {
+            return send(res, 400, { error: 'You cannot disable your own administrator account.' });
+          }
+          if (disabled && target.role === 'admin') {
+            const admins = (await store.listUsers())
+              .filter((u) => u.role === 'admin' && !u.disabled);
+            if (admins.length <= 1) {
+              return send(res, 400, { error: 'Keep at least one enabled administrator.' });
+            }
+          }
+          const updated = await store.updateUser(target.id, {
+            disabled: Boolean(disabled),
+            sessionVersion: (target.sessionVersion || 1) + (disabled ? 1 : 0),
+          });
+          await activity(user, 'security',
+            disabled ? 'Account disabled' : 'Account enabled', target.email);
+          return send(res, 200, { user: publicUser(updated) });
         }
 
         if (route === 'GET /api/horizon/about') {
