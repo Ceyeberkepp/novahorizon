@@ -1,2 +1,85 @@
-# novahorizon
-nh
+# Nova Horizon
+
+*Endless solutions. Endless support.*
+
+Nova Horizon is the suite entrance for the Nova apps — one account/login,
+app launcher tiles with live (real, probed) status, client workspace, and
+the right-hand **Needs attention / Suite health** panels aligned with the
+tile rows. Settings is pinned at the sidebar bottom; the version appears
+only in **Settings > About**, never on the dashboard.
+
+## Own repo, own instance
+
+Nova Horizon is its **own repository and its own instance/container**,
+separate from the NovaCloud infrastructure console. It runs **on**
+NovaCloud infrastructure (VMs/containers/networking/storage/databases/
+NovaGate identity) with its own domain and login. Clients use Horizon as
+the suite entrance only; they never reach the NovaCloud operator console
+from here. Oracle AI is Horus-system only and is not a Horizon surface.
+
+This repository was extracted from the `/horizon` surface that previously
+lived inside NovaCloud, keeping the approved design exactly: logo concept
+A, Apple HIG visual design, aligned panels, wordmark on one line.
+
+## Run it
+
+Container (recommended):
+
+```sh
+docker build -t nova-horizon .
+docker run -d --name nova-horizon -p 3000:3000 \
+  -e DATABASE_URL=postgres://horizon:secret@db:5432/novahorizon \
+  nova-horizon
+```
+
+Bare container/host, one paste (bootstraps curl, installs Node.js if
+missing, generates its own session secret):
+
+```sh
+sh bootstrap.sh
+```
+
+Then open `http://<host>:3000` and create the first administrator in the
+web GUI. Setup closes permanently after that. No install token, no seeded
+admin prompt.
+
+## Configuration
+
+See `.env.example`. Highlights:
+
+- `DATABASE_URL` — PostgreSQL is the production default. Without it,
+  Horizon falls back to a local JSON file and says so in Suite health.
+- `NOVAGATE_ISSUER` / `NOVAGATE_CLIENT_ID` / `NOVAGATE_CLIENT_SECRET` —
+  NovaGate single sign-on (OIDC authorization code + PKCE; Horizon is the
+  relying party, NovaGate inside NovaCloud is the identity provider).
+  Register redirect URI `https://<horizon-domain>/api/auth/external/callback`
+  in NovaGate. Unconfigured SSO is shown honestly as not configured.
+- `NOVACLOUD_URL` — links this instance to its NovaCloud for the NovaGate
+  status panel.
+- `HORIZON_APP_<APP>_URL` — one per suite tile (Horus, NexusRMM,
+  HorusSupport, Nexus CRM, NovaMDM, Nexus Workspace, NovaMail, Nova Sites,
+  LightNas). Tiles probe `<URL>/api/health` for real status; unconfigured
+  tiles say "not configured" — no fake online states.
+
+Local accounts support scrypt passwords, TOTP two-factor authentication,
+login rate limiting, password change, and recorded terms acceptance.
+Email verification/reset delivery requires NovaMail/SMTP configuration and
+says so plainly until then.
+
+## Develop
+
+```sh
+npm install
+npm run build
+npm test
+npm start
+```
+
+Desktop layout is separate from the mobile layout; Android/iPhone reuse
+this mobile web app with native functionality (notifications and the
+like) added on top in their shells.
+
+## License
+
+Proprietary — see `LICENSE`. Terms and license conditions are presented
+in the app and acceptance is recorded.
