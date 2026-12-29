@@ -61,6 +61,22 @@ See `.env.example`. Highlights:
   LightNas). Tiles probe `<URL>/api/health` for real status; unconfigured
   tiles say "not configured" — no fake online states.
 
+## Full setup in Settings (admin)
+
+An administrator finishes setup in the GUI — no env editing needed after
+first boot:
+
+- **Settings > Suite setup** — workspace name plus each Nova app's address
+  and health path. Saved values persist (PostgreSQL `horizon_settings`, or
+  the JSON fallback) and win over environment bootstrap values; tiles then
+  probe the saved addresses for real status.
+- **Settings > People** — add people (admin/member, temporary password,
+  must change at first sign-in), issue one-time 24-hour password reset
+  links (only the hash is stored; the link is shown once), and
+  disable/enable accounts (disabling signs the person out everywhere).
+  Members cannot read or change admin setup. The last enabled administrator
+  cannot be disabled.
+
 Local accounts support scrypt passwords, TOTP two-factor authentication,
 login rate limiting, password change, and recorded terms acceptance.
 Email verification/reset delivery requires NovaMail/SMTP configuration and
