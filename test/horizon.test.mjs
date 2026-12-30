@@ -439,5 +439,5 @@ test('v0.4 deep status: app attention/metrics, NovaCloud summary, token never ex
     body: JSON.stringify({ apps: { horus: { url: appUrl, health: '/api/health', statusPath: 'https://evil.example/x' } } }),
   });
   assert.equal(res.status, 400);
-  assert.equal(VERSION, '0.4.0');
+  assert.equal(VERSION, '0.5.0');
 });

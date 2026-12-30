@@ -67,6 +67,15 @@ See `.env.example`. Highlights:
   bypasses). Unconfigured tiles say "not configured" — no fake online
   states. Optional per app: `HORIZON_APP_<APP>_LAUNCH_PATH` (e.g.
   `/auth/novagate`) + `HORIZON_APP_<APP>_SSO=1` for SSO launch.
+- Mail sending (v0.5): `HORIZON_SMTP_HOST` / `HORIZON_SMTP_PORT` /
+  `HORIZON_SMTP_USER` / `HORIZON_SMTP_PASS` / `HORIZON_SMTP_FROM`
+  (point it at NovaMail submission or any SMTP server; STARTTLS when
+  offered, implicit TLS on 465 or `HORIZON_SMTP_SECURE=1`). Forgot-password
+  then emails a real 1-hour reset link (same generic answer whether or
+  not the account exists), email verification sends for real, and
+  Settings > Mail shows the configuration (never the password) with a
+  send-test-email button. `HORIZON_PUBLIC_URL` sets the link base.
+  Unconfigured, Horizon says so plainly and admins issue reset links.
 - Deep status (v0.4): optional per-app status endpoint
   (`HORIZON_APP_<APP>_STATUS_PATH`, or Settings > Suite setup) reporting
   `{attention, metrics}` — tiles show the app-reported attention count,
@@ -101,8 +110,8 @@ first boot:
 
 Local accounts support scrypt passwords, TOTP two-factor authentication,
 login rate limiting, password change, and recorded terms acceptance.
-Email verification/reset delivery requires NovaMail/SMTP configuration and
-says so plainly until then.
+Email verification/reset delivery sends through the configured SMTP
+server (NovaMail submission works) and says so plainly until configured.
 
 ## Develop
 

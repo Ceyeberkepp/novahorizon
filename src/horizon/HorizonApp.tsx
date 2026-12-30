@@ -311,6 +311,9 @@ export default function HorizonApp() {
           `/api/horizon/admin/users/${target.id}/reset-link`, 'POST', {});
         setResetLink(`${window.location.origin}${data.resetPath}`);
         setNotice(`Reset link for ${target.email} (expires in 24 hours, shown once):`);
+      } else if (action === 'mail-test') {
+        const data = await adminRequest('/api/horizon/admin/mail/test', 'POST', {});
+        setNotice(data.message || 'Test email sent.');
       } else if (action === 'toggle-disabled' && target) {
         await adminRequest(`/api/horizon/admin/users/${target.id}/disabled`, 'POST',
           { disabled: !target.disabled });
@@ -594,6 +597,30 @@ export default function HorizonApp() {
                       Save suite apps
                     </button>
                   </div>
+                </div>
+                <div className="hz-panel">
+                  <h2><Mail size={17} /> Mail</h2>
+                  {adminConfig.mail?.configured ? (
+                    <>
+                      <p className="hz-muted">
+                        Sending through {adminConfig.mail.host}:{adminConfig.mail.port}
+                        {adminConfig.mail.secure ? ' (implicit TLS)' : adminConfig.mail.starttls ? ' (STARTTLS when offered)' : ''}
+                        {' '}as {adminConfig.mail.from}. Password-reset and
+                        email-verification links are sent for real.
+                      </p>
+                      <div className="hz-security-actions">
+                        <button className="hz-primary hz-primary-inline"
+                          onClick={() => void adminAction('mail-test')}>
+                          Send test email to me
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <p className="hz-muted">
+                      Not configured yet. {adminConfig.mail?.detail
+                        || 'Set the HORIZON_SMTP_* environment values and restart.'}
+                    </p>
+                  )}
                 </div>
                 <div className="hz-panel">
                   <h2><Users size={17} /> People</h2>
