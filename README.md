@@ -27,8 +27,12 @@ A, Apple HIG visual design, aligned panels, wordmark on one line.
 
 Bare container/host, one paste — nothing assumed present, not even curl.
 The installer bootstraps curl/openssl/tar (apt/dnf/yum/apk), downloads
-the checksum-verified prebuilt bundle from GitHub Releases (no build on
-the target), installs Node.js 22 if no Node 20+ is present, sets up its
+the checksum-verified prebuilt bundle from GitHub Releases when one is
+published for the installer version — otherwise it downloads the GitHub
+source archive, verifies its `package.json` version matches the
+installer exactly, and uses the committed prebuilt frontend in
+`release-dist/` (no frontend build on the target either way; source
+mode installs production dependencies only), installs Node.js 22 if no Node 20+ is present, sets up its
 own loopback PostgreSQL cluster tuned small (64MB shared_buffers, 20
 connections; honest labeled JSON fallback if PostgreSQL cannot be
 installed), generates its own secrets and a self-signed HTTPS

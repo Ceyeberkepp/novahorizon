@@ -4,7 +4,11 @@
 #
 # One paste on a bare container/host (see README) installs everything:
 # curl/ca-certificates if missing, the verified prebuilt Nova Horizon
-# bundle (no build on this machine), Node.js 22 if missing, PostgreSQL
+# bundle from GitHub Releases when published (no build on this machine),
+# otherwise the version-checked source archive from GitHub carrying the
+# committed prebuilt frontend in release-dist/ (still no frontend build
+# on this machine; only production dependencies are installed),
+# Node.js 22 if missing, PostgreSQL
 # if the package manager offers it, a self-signed HTTPS certificate,
 # generated secrets, and a service. Then open the printed https:// URL
 # and create the first administrator in the web GUI. No install token,
@@ -13,7 +17,7 @@
 # PostgreSQL tuned small (64 MB shared buffers, 20 connections).
 set -eu
 
-VERSION="0.7.2"
+VERSION="0.8.0"
 REPO="Ceyeberkepp/novahorizon"
 APP_DIR="${HORIZON_HOME:-/opt/nova-horizon}"
 WANTED_PORT="${PORT:-3000}"
@@ -95,13 +99,27 @@ if [ -z "$NODE_BIN" ]; then
 fi
 log "Node: $($NODE_BIN --version)"
 
+SOURCE_MODE=0
 if [ -n "${HORIZON_BUNDLE_FILE:-}" ]; then
   cp "$HORIZON_BUNDLE_FILE" "$TMP/$BUNDLE"
   [ -f "${HORIZON_BUNDLE_FILE}.sha256" ] && cp "${HORIZON_BUNDLE_FILE}.sha256" "$TMP/$BUNDLE.sha256" || true
 else
   log "Downloading Nova Horizon ${VERSION}..."
-  curl -fsSL "${BASE_URL}/${BUNDLE}" -o "$TMP/$BUNDLE" || die "bundle download failed from ${BASE_URL}/${BUNDLE}"
-  curl -fsSL "${BASE_URL}/${BUNDLE}.sha256" -o "$TMP/$BUNDLE.sha256" || die "bundle checksum download failed"
+  if curl -fsSL "${BASE_URL}/${BUNDLE}" -o "$TMP/$BUNDLE" \
+      && curl -fsSL "${BASE_URL}/${BUNDLE}.sha256" -o "$TMP/$BUNDLE.sha256"; then
+    log "Release bundle downloaded."
+  else
+    # No published release bundle for this version yet: fall back to the
+    # GitHub source archive, which carries the committed prebuilt
+    # frontend (release-dist/). The archive version must match this
+    # installer exactly or nothing is installed.
+    SOURCE_MODE=1
+    SOURCE_REF="${HORIZON_SOURCE_REF:-main}"
+    log "No release bundle for ${VERSION}; downloading the version-checked source archive (${SOURCE_REF})..."
+    curl -fsSL "${HORIZON_SOURCE_URL:-https://codeload.github.com/${REPO}/tar.gz/${SOURCE_REF}}" -o "$TMP/$BUNDLE" \
+      || die "source archive download failed for ${REPO}@${SOURCE_REF}"
+    rm -f "$TMP/$BUNDLE.sha256"
+  fi
 fi
 if [ -f "$TMP/$BUNDLE.sha256" ]; then
   EXPECTED=$(awk '{print $1}' "$TMP/$BUNDLE.sha256")
@@ -120,12 +138,41 @@ tar -xzf "$TMP/$BUNDLE" -C "$TMP/extract"
 SRC="$TMP/extract"
 [ -f "$SRC/package.json" ] || SRC=$(find "$TMP/extract" -maxdepth 2 -name package.json -exec dirname {} \; | head -1)
 [ -n "$SRC" ] && [ -f "$SRC/server/server.mjs" ] || die "bundle does not contain the Nova Horizon server"
+if [ "$SOURCE_MODE" = "1" ]; then
+  FOUND_VERSION=$("$NODE_BIN" -p "require(process.argv[1]).version" "$SRC/package.json" 2>/dev/null || echo "")
+  [ "$FOUND_VERSION" = "$VERSION" ] \
+    || die "source archive is Nova Horizon ${FOUND_VERSION:-unknown}, this installer is ${VERSION}; nothing installed"
+  [ -f "$SRC/release-dist/index.html" ] \
+    || die "source archive has no committed prebuilt frontend (release-dist/); nothing installed"
+  log "Source archive version ${FOUND_VERSION} verified; using its prebuilt frontend."
+fi
 for d in dist server node_modules public; do
   [ -d "$SRC/$d" ] && { rm -rf "$APP_DIR/$d"; cp -R "$SRC/$d" "$APP_DIR/$d"; }
 done
-for f in package.json LICENSE README.md install.sh; do
+if [ "$SOURCE_MODE" = "1" ]; then
+  rm -rf "$APP_DIR/dist"
+  cp -R "$SRC/release-dist" "$APP_DIR/dist"
+  # Icons/manifest ship in public/ in the source archive; the server
+  # serves them from dist/.
+  [ -d "$SRC/public" ] && cp -R "$SRC/public/." "$APP_DIR/dist/"
+fi
+for f in package.json package-lock.json LICENSE README.md install.sh; do
   [ -f "$SRC/$f" ] && cp "$SRC/$f" "$APP_DIR/$f"
 done
+if [ "$SOURCE_MODE" = "1" ] && [ ! -d "$APP_DIR/node_modules/pg" ]; then
+  NPM_CLI="$(dirname "$(dirname "$NODE_BIN")")/lib/node_modules/npm/bin/npm-cli.js"
+  [ -f "$NPM_CLI" ] || NPM_CLI="/usr/lib/node_modules/npm/bin/npm-cli.js"
+  log "Installing production dependencies (no frontend build on this machine)..."
+  if command -v npm >/dev/null 2>&1; then
+    (cd "$APP_DIR" && NODE_OPTIONS=--max-old-space-size=512 npm ci --omit=dev --ignore-scripts --no-audit --no-fund) \
+      || die "production dependency install failed"
+  elif [ -f "$NPM_CLI" ]; then
+    (cd "$APP_DIR" && NODE_OPTIONS=--max-old-space-size=512 "$NODE_BIN" "$NPM_CLI" ci --omit=dev --ignore-scripts --no-audit --no-fund) \
+      || die "production dependency install failed"
+  else
+    die "npm was not found; cannot install production dependencies"
+  fi
+fi
 chmod +x "$APP_DIR/install.sh" 2>/dev/null || true
 
 RUN_USER=$(id -un)
