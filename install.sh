@@ -13,7 +13,7 @@
 # PostgreSQL tuned small (64 MB shared buffers, 20 connections).
 set -eu
 
-VERSION="0.7.0"
+VERSION="0.7.1"
 REPO="Ceyeberkepp/novahorizon"
 APP_DIR="${HORIZON_HOME:-/opt/nova-horizon}"
 WANTED_PORT="${PORT:-3000}"
@@ -136,6 +136,8 @@ if [ "$(id -u)" = "0" ]; then
   fi
   id nova-horizon >/dev/null 2>&1 && RUN_USER=nova-horizon
 fi
+# The service user must own its home before PostgreSQL initdb runs as it.
+chown "$RUN_USER" "$APP_DIR" 2>/dev/null || true
 as_run_user() {
   if [ "$RUN_USER" != "$(id -un)" ]; then
     if command -v runuser >/dev/null 2>&1; then runuser -u "$RUN_USER" -- "$@";
@@ -162,7 +164,7 @@ elif [ "${HORIZON_PG:-auto}" != "off" ]; then
     chown -R "$RUN_USER" "$APP_DIR/data" 2>/dev/null || true
     if [ ! -f "$PGDATA/PG_VERSION" ]; then
       mkdir -p "$PGDATA"; chown "$RUN_USER" "$PGDATA" 2>/dev/null || true; chmod 700 "$PGDATA"
-      as_run_user "$PGBIN/initdb" -D "$PGDATA" -U horizon --auth=trust >/dev/null 2>&1 || true
+      as_run_user "$PGBIN/initdb" -D "$PGDATA" -U horizon --auth=trust >>"$APP_DIR/data/postgres-init.log" 2>&1 || true
     fi
     if [ -f "$PGDATA/PG_VERSION" ] && ! grep -q 'Nova Horizon small-container' "$PGDATA/postgresql.conf"; then
       PG_PORT=$("$NODE_BIN" -e 'const n=require("net");let p=5433;const t=()=>{const s=n.createServer();s.once("error",()=>{p++;t()});s.listen(p,"127.0.0.1",()=>s.close(()=>console.log(p)))};t()')
