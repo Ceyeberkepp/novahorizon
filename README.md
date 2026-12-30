@@ -67,6 +67,16 @@ See `.env.example`. Highlights:
   bypasses). Unconfigured tiles say "not configured" — no fake online
   states. Optional per app: `HORIZON_APP_<APP>_LAUNCH_PATH` (e.g.
   `/auth/novagate`) + `HORIZON_APP_<APP>_SSO=1` for SSO launch.
+- Deep status (v0.4): optional per-app status endpoint
+  (`HORIZON_APP_<APP>_STATUS_PATH`, or Settings > Suite setup) reporting
+  `{attention, metrics}` — tiles show the app-reported attention count,
+  Needs attention and the Health report surface it, and a status
+  endpoint that stops answering degrades the tile honestly. The bearer
+  token (`HORIZON_APP_<APP>_STATUS_TOKEN`) is environment-only: never
+  stored in Settings, never returned to the browser. With
+  `NOVACLOUD_STATUS_TOKEN` set (same value as `NOVACLOUD_HORIZON_TOKEN`
+  on NovaCloud), the NovaCloud panel shows real host/VM/container/
+  network counts from NovaCloud's token-authenticated summary.
 
 ## Full setup in Settings (admin)
 
@@ -74,7 +84,7 @@ An administrator finishes setup in the GUI — no env editing needed after
 first boot:
 
 - **Settings > Suite setup** — workspace name plus each Nova app's address,
-  health path, SSO launch path and NovaGate-SSO flag. Saved values persist
+  health path, SSO launch path, NovaGate-SSO flag and status path. Saved values persist
   (PostgreSQL `horizon_settings`, or the JSON fallback) and win over
   environment bootstrap values; tiles then probe the saved addresses for
   real status. SSO launch deep-links to the app's own NovaGate login

@@ -15,7 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createStore, newId } from './store.mjs';
 
-export const VERSION = '0.3.0';
+export const VERSION = '0.4.0';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -171,6 +171,11 @@ export async function createHorizonServer(options = {}) {
       // never mints tokens for suite apps; SSO happens at the app.
       launchPath: env[`${key}_LAUNCH_PATH`] || '',
       sso: env[`${key}_SSO`] === '1' || env[`${key}_SSO`] === 'true',
+      // Deep status: optional app endpoint reporting attention/metrics.
+      // The bearer token is environment-only (never stored in Settings,
+      // never returned to the browser); only its presence is reported.
+      statusPath: env[`${key}_STATUS_PATH`] || '',
+      statusTokenConfigured: Boolean(env[`${key}_STATUS_TOKEN`]),
     };
   };
 
@@ -185,6 +190,8 @@ export async function createHorizonServer(options = {}) {
           health: saved[kind].health || '/api/health',
           launchPath: saved[kind].launchPath || '',
           sso: Boolean(saved[kind].sso),
+          statusPath: saved[kind].statusPath || '',
+          statusTokenConfigured: Boolean(env[`HORIZON_APP_${kind.toUpperCase()}_STATUS_TOKEN`]),
           source: saved[kind].url ? 'settings' : 'not-configured',
         };
       } else {
@@ -205,13 +212,44 @@ export async function createHorizonServer(options = {}) {
   const probeCache = new Map(); // kind -> {at, key, tile}
   const PROBE_CACHE_MS = 15_000;
 
+  async function probeDeepStatus(kind, url, statusPath) {
+    if (!statusPath) return null;
+    const token = env[`HORIZON_APP_${kind.toUpperCase()}_STATUS_TOKEN`] || '';
+    try {
+      const res = await fetchImpl(new URL(statusPath, url), {
+        signal: AbortSignal.timeout(3000),
+        headers: token ? { authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) return { reachable: false, httpStatus: res.status, attention: null, metrics: null };
+      const body = JSON.parse((await res.text()).slice(0, 16384));
+      if (!body || typeof body !== 'object') {
+        return { reachable: false, httpStatus: res.status, attention: null, metrics: null };
+      }
+      const attention = Number.isFinite(Number(body.attention)) && body.attention !== null
+        && body.attention !== undefined ? Math.max(0, Math.trunc(Number(body.attention))) : null;
+      let metrics = null;
+      if (body.metrics && typeof body.metrics === 'object' && !Array.isArray(body.metrics)) {
+        metrics = {};
+        for (const [key, value] of Object.entries(body.metrics).slice(0, 8)) {
+          if (typeof value === 'number' && Number.isFinite(value)) metrics[String(key).slice(0, 40)] = value;
+          else if (typeof value === 'string') metrics[String(key).slice(0, 40)] = value.slice(0, 60);
+        }
+        if (!Object.keys(metrics).length) metrics = null;
+      }
+      return { reachable: true, httpStatus: res.status, attention, metrics };
+    } catch {
+      return { reachable: false, httpStatus: null, attention: null, metrics: null };
+    }
+  }
+
   async function probeTile(kind, name, config, refresh = false) {
-    const { url, health, sso, launchPath } = config[kind];
-    const base = { kind, name, ssoConfigured: Boolean(sso && launchPath) };
+    const { url, health, sso, launchPath, statusPath } = config[kind];
+    const base = { kind, name, ssoConfigured: Boolean(sso && launchPath),
+      deepStatusConfigured: Boolean(statusPath) };
     if (!url) {
       return { ...base, status: 'not-configured', detail: 'Not configured on this Horizon instance yet.', launchable: false };
     }
-    const cacheKey = `${url}|${health}|${launchPath || ''}|${sso ? 1 : 0}`;
+    const cacheKey = `${url}|${health}|${launchPath || ''}|${sso ? 1 : 0}|${statusPath || ''}`;
     const cached = probeCache.get(kind);
     if (!refresh && cached && cached.key === cacheKey && Date.now() - cached.at < PROBE_CACHE_MS) {
       return cached.tile;
@@ -250,6 +288,17 @@ export async function createHorizonServer(options = {}) {
         launchable: true, latencyMs: Date.now() - started, httpStatus: null,
         appVersion: null, appStatus: null, checkedAt: new Date().toISOString() };
     }
+    if (statusPath && tile.status !== 'offline') {
+      const deep = await probeDeepStatus(kind, url, statusPath);
+      tile = { ...tile, attention: deep?.attention ?? null, metrics: deep?.metrics ?? null,
+        deepStatusReachable: Boolean(deep?.reachable) };
+      if (deep && !deep.reachable && tile.status === 'online') {
+        tile = { ...tile, status: 'degraded',
+          detail: `Online, but its status endpoint is not answering${deep.httpStatus ? ` (HTTP ${deep.httpStatus})` : ''}.` };
+      }
+    } else {
+      tile = { ...tile, attention: null, metrics: null, deepStatusReachable: null };
+    }
     probeCache.set(kind, { at: Date.now(), key: cacheKey, tile });
     return tile;
   }
@@ -257,7 +306,10 @@ export async function createHorizonServer(options = {}) {
   // Live NovaCloud link probe (infrastructure Horizon runs on; the
   // console itself stays separate and is never linked as a tile).
   async function probeNovaCloud(refresh = false) {
-    if (!env.NOVACLOUD_URL) return { configured: false, reachable: false, latencyMs: null };
+    if (!env.NOVACLOUD_URL) {
+      return { configured: false, reachable: false, latencyMs: null, summary: null,
+        summaryConfigured: Boolean(env.NOVACLOUD_STATUS_TOKEN) };
+    }
     const cached = probeCache.get('__novacloud');
     if (!refresh && cached && cached.key === env.NOVACLOUD_URL
       && Date.now() - cached.at < PROBE_CACHE_MS) return cached.tile;
@@ -267,10 +319,31 @@ export async function createHorizonServer(options = {}) {
       const res = await fetchImpl(new URL('/api/health', env.NOVACLOUD_URL),
         { signal: AbortSignal.timeout(3000) });
       result = { configured: true, reachable: res.ok, httpStatus: res.status,
-        latencyMs: Date.now() - started, checkedAt: new Date().toISOString() };
+        latencyMs: Date.now() - started, checkedAt: new Date().toISOString(),
+        summary: null, summaryConfigured: Boolean(env.NOVACLOUD_STATUS_TOKEN) };
+      if (res.ok && env.NOVACLOUD_STATUS_TOKEN) {
+        try {
+          const summaryRes = await fetchImpl(
+            new URL('/api/horizon/infra-summary', env.NOVACLOUD_URL), {
+              signal: AbortSignal.timeout(3000),
+              headers: { authorization: `Bearer ${env.NOVACLOUD_STATUS_TOKEN}` },
+            });
+          if (summaryRes.ok) {
+            const body = JSON.parse((await summaryRes.text()).slice(0, 8192));
+            const count = (v) => (Number.isFinite(Number(v)) ? Math.max(0, Math.trunc(Number(v))) : null);
+            result.summary = {
+              hosts: count(body.hosts), hostsOnline: count(body.hostsOnline),
+              vms: count(body.vms), containers: count(body.containers),
+              networks: count(body.networks), volumes: count(body.volumes),
+              tenants: count(body.tenants), attention: count(body.attention),
+            };
+          }
+        } catch { /* summary stays null; health reachability already reported */ }
+      }
     } catch {
       result = { configured: true, reachable: false, httpStatus: null,
-        latencyMs: Date.now() - started, checkedAt: new Date().toISOString() };
+        latencyMs: Date.now() - started, checkedAt: new Date().toISOString(),
+        summary: null, summaryConfigured: Boolean(env.NOVACLOUD_STATUS_TOKEN) };
     }
     probeCache.set('__novacloud', { at: Date.now(), key: env.NOVACLOUD_URL, tile: result });
     return result;
@@ -581,6 +654,15 @@ export async function createHorizonServer(options = {}) {
           for (const t of tiles.filter((x) => x.status === 'offline' || x.status === 'degraded')) {
             needsAttention.push({ severity: 'high', title: `${t.name} needs attention`, detail: t.detail });
           }
+          for (const t of tiles.filter((x) => typeof x.attention === 'number' && x.attention > 0)) {
+            needsAttention.push({ severity: 'medium', title: `${t.name} reports ${t.attention} item(s) needing attention`,
+              detail: 'Reported by the app itself through its Horizon status endpoint.' });
+          }
+          if (novaCloud.summary && typeof novaCloud.summary.attention === 'number'
+            && novaCloud.summary.attention > 0) {
+            needsAttention.push({ severity: 'high', title: 'NovaCloud infrastructure needs attention',
+              detail: 'NovaCloud reports its compute host(s) offline in its Horizon summary.' });
+          }
           if (user.role === 'admin' && configured === 0) {
             needsAttention.push({ severity: 'medium', title: 'Finish suite setup', detail: 'Connect your Nova apps in Settings so their tiles go live.' });
           }
@@ -603,6 +685,11 @@ export async function createHorizonServer(options = {}) {
               { label: 'NovaGate SSO', value: novagate.configured ? 'Configured' : 'Not configured' },
               { label: 'NovaCloud link', value: !novaCloud.configured ? 'Not linked'
                 : novaCloud.reachable ? `Reachable · ${novaCloud.latencyMs} ms` : 'Unreachable' },
+              { label: 'Apps needing attention', value: `${tiles.filter((t) => typeof t.attention === 'number' && t.attention > 0).length} of ${tiles.filter((t) => t.deepStatusConfigured).length} reporting` },
+              ...(novaCloud.summary ? [{
+                label: 'NovaCloud infrastructure',
+                value: `${novaCloud.summary.hostsOnline ?? '—'} of ${novaCloud.summary.hosts ?? '—'} hosts · ${novaCloud.summary.vms ?? '—'} VMs · ${novaCloud.summary.containers ?? '—'} containers · ${novaCloud.summary.networks ?? '—'} networks`,
+              }] : []),
               { label: 'Storage', value: store.kind === 'postgresql' ? 'PostgreSQL' : 'Local file (configure PostgreSQL)' },
             ],
             infrastructure: {
@@ -615,6 +702,8 @@ export async function createHorizonServer(options = {}) {
                 : novaCloud.reachable
                   ? 'Nova Horizon is running on NovaCloud infrastructure; the infrastructure console stays separate.'
                   : 'Linked to NovaCloud, but its health check is not answering right now.',
+              summary: novaCloud.summary || null,
+              summaryConfigured: Boolean(novaCloud.summaryConfigured),
             },
             termsAccepted: user.termsVersion === TERMS.version,
           });
@@ -695,7 +784,12 @@ export async function createHorizonServer(options = {}) {
               || /[\s\\]/.test(launchPath))) {
               return send(res, 400, { error: `${kind} SSO launch path must be a path on the app (starting with /, no spaces).` });
             }
-            saved[kind] = { url: appUrl, health, launchPath, sso: Boolean(value?.sso) };
+            const statusPath = String(value?.statusPath || '').trim();
+            if (statusPath && (!statusPath.startsWith('/') || statusPath.startsWith('//')
+              || /[\s\\]/.test(statusPath))) {
+              return send(res, 400, { error: `${kind} status path must be a path on the app (starting with /, no spaces).` });
+            }
+            saved[kind] = { url: appUrl, health, launchPath, sso: Boolean(value?.sso), statusPath };
           }
           await store.setSetting('suiteApps', saved);
           await activity(user, 'setup', 'Suite app configuration saved',
