@@ -1,5 +1,7 @@
 # Nova Horizon
 
+<p align="center"><img src="public/logo.png" alt="Nova Horizon logo" width="220"></p>
+
 *Endless solutions. Endless support.*
 
 Nova Horizon is the suite entrance for the Nova apps — one account/login,
@@ -23,25 +25,36 @@ A, Apple HIG visual design, aligned panels, wordmark on one line.
 
 ## Run it
 
-Container (recommended):
+Bare container/host, one paste — nothing assumed present, not even curl.
+The installer bootstraps curl/openssl/tar (apt/dnf/yum/apk), downloads
+the checksum-verified prebuilt bundle from GitHub Releases (no build on
+the target), installs Node.js 22 if no Node 20+ is present, sets up its
+own loopback PostgreSQL cluster tuned small (64MB shared_buffers, 20
+connections; honest labeled JSON fallback if PostgreSQL cannot be
+installed), generates its own secrets and a self-signed HTTPS
+certificate, picks a free port from 3000 up, and runs as a service
+(systemd with MemoryMax=1G, or a detached pidfile service). Sized for a
+2 GB RAM / 25 GB storage container. Re-running upgrades in place and
+keeps data, secrets and port; `--remove` / `--remove-data` uninstall.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Ceyeberkepp/novahorizon/main/bootstrap.sh | sh
+```
+
+Then open the printed `https://<host>:<port>` URL (accept the self-signed
+certificate warning, or put your own domain/certificate in front) and
+create the first administrator in the web GUI. Setup closes permanently
+after that. No install token, no seeded admin prompt — do setup
+immediately, the first opener becomes admin.
+
+Container alternative:
 
 ```sh
 docker build -t nova-horizon .
 docker run -d --name nova-horizon -p 3000:3000 \
-  -e DATABASE_URL=postgres://horizon:secret@db:5432/novahorizon \
+  -e DATABASE_URL=postgres://user:pass@host:5432/nova_horizon \
   nova-horizon
 ```
-
-Bare container/host, one paste (bootstraps curl, installs Node.js if
-missing, generates its own session secret):
-
-```sh
-sh bootstrap.sh
-```
-
-Then open `http://<host>:3000` and create the first administrator in the
-web GUI. Setup closes permanently after that. No install token, no seeded
-admin prompt.
 
 ## Configuration
 

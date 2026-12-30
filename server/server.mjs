@@ -6,6 +6,8 @@
 // one line, version only in Settings > About. No fake data: unconfigured
 // apps and identity say so plainly.
 import { createServer as httpCreateServer } from 'node:http';
+import { createServer as httpsCreateServer } from 'node:https';
+import { readFileSync } from 'node:fs';
 import {
   createHash, createHmac, createPublicKey, randomBytes, scryptSync,
   timingSafeEqual, verify as cryptoVerify,
@@ -16,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { createStore, newId } from './store.mjs';
 import { mailConfigFromEnv, mailStatus, sendMail } from './mailer.mjs';
 
-export const VERSION = '0.6.0';
+export const VERSION = '0.7.0';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -126,8 +128,10 @@ export async function createHorizonServer(options = {}) {
   const fetchImpl = options.fetchImpl || fetch;
   const loginAttempts = new Map(); // ip+login -> {count, until}
   const mail = mailConfigFromEnv(env);
+  const isHttps = (req) => Boolean(req.socket?.encrypted)
+    || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
   const publicBase = (req) => mail.publicUrl
-    || `${String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim()}://${req.headers.host}`;
+    || `${isHttps(req) ? 'https' : 'http'}://${req.headers.host}`;
   const sendHorizonMail = (message) => sendMail(mail, message,
     options.mailConnect ? { connect: options.mailConnect } : {});
 
@@ -179,7 +183,7 @@ export async function createHorizonServer(options = {}) {
       sub: user.id, sv: user.sessionVersion || 1, sid: record.id,
       exp: now.getTime() + SESSION_TTL_MS,
     });
-    return `horizon_session=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${SESSION_TTL_MS / 1000}`;
+    return `horizon_session=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${SESSION_TTL_MS / 1000}${isHttps(req) ? '; Secure' : ''}`;
   }
   const clearSessionCookie =
     'horizon_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0';
@@ -434,13 +438,22 @@ export async function createHorizonServer(options = {}) {
     return JSON.parse(Buffer.concat(chunks).toString() || '{}');
   }
 
-  const server = httpCreateServer(async (req, res) => {
+  // v0.7: HTTPS on the instance itself. The installer generates a
+  // self-signed certificate (own instance trust; browsers warn until the
+  // operator installs a publicly trusted certificate) and points these
+  // at it. Without them the server stays plain HTTP for local dev only.
+  const tlsCertFile = options.tlsCertFile || env.HORIZON_TLS_CERT_FILE || '';
+  const tlsKeyFile = options.tlsKeyFile || env.HORIZON_TLS_KEY_FILE || '';
+  const tlsOptions = (tlsCertFile && tlsKeyFile)
+    ? { cert: readFileSync(tlsCertFile), key: readFileSync(tlsKeyFile) }
+    : (options.tls || null);
+  const handler = async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
       const route = `${req.method} ${url.pathname}`;
 
       if (route === 'GET /api/health') {
-        return send(res, 200, { ok: true, product: 'Nova Horizon', store: store.kind });
+        return send(res, 200, { ok: true, product: 'Nova Horizon', version: VERSION, store: store.kind, tls: Boolean(tlsOptions) });
       }
 
       if (route === 'GET /api/auth/config') {
@@ -1135,8 +1148,8 @@ export async function createHorizonServer(options = {}) {
       if (!filePath.startsWith(dist)) return send(res, 400, 'Bad path');
       try {
         const data = await readFile(filePath);
-        const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.svg': 'image/svg+xml' };
-        res.writeHead(200, { 'content-type': types[path.extname(filePath)] || 'application/octet-stream' });
+        const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.webp': 'image/webp', '.json': 'application/json' };
+        res.writeHead(200, { 'content-type': types[path.extname(filePath)] || 'application/octet-stream', 'cache-control': requested.startsWith('assets/') ? 'public, max-age=31536000, immutable' : 'no-cache' });
         return res.end(data);
       } catch {
         try {
@@ -1150,9 +1163,10 @@ export async function createHorizonServer(options = {}) {
     } catch (err) {
       return send(res, 500, { error: `Nova Horizon error: ${err.message}` });
     }
-  });
+  };
+  const server = tlsOptions ? httpsCreateServer(tlsOptions, handler) : httpCreateServer(handler);
 
-  return { server, store };
+  return { server, store, tls: Boolean(tlsOptions) };
 }
 
 async function verifyIdToken(idToken, disc, novagate) {
@@ -1175,9 +1189,21 @@ async function verifyIdToken(idToken, disc, novagate) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const port = Number(process.env.PORT || 3000);
-  const { server, store } = await createHorizonServer();
+  const wanted = Number(process.env.PORT || 3000);
+  const { server, store, tls } = await createHorizonServer();
+  const scheme = tls ? 'https' : 'http';
+  // Free-port: if the wanted port is taken by something else, walk up
+  // (installer normally pre-picks a free port and records it in .env).
+  let port = wanted;
+  server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE' && port < wanted + 50) {
+      port += 1;
+      console.log(`Port ${port - 1} is in use; trying ${port}...`);
+      server.listen(port);
+    } else { console.error(err); process.exit(1); }
+  });
   server.listen(port, () => {
-    console.log(`Nova Horizon ${VERSION} listening on http://0.0.0.0:${port} (storage: ${store.kind})`);
+    console.log(`Nova Horizon ${VERSION} listening on ${scheme}://0.0.0.0:${port} (storage: ${store.kind})`);
+    console.log(`Open ${scheme}://<this-host>:${port} and create the first administrator in the web GUI.`);
   });
 }
