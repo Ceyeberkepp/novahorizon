@@ -89,6 +89,20 @@ See `.env.example`. Highlights:
   Settings > Mail shows the configuration (never the password) with a
   send-test-email button. `HORIZON_PUBLIC_URL` sets the link base.
   Unconfigured, Horizon says so plainly and admins issue reset links.
+- Health monitoring (v0.8): every real probe — dashboard loads and a
+  background monitor (`HORIZON_MONITOR_INTERVAL_SECONDS`, default 300,
+  minimum 30, `0` disables the background monitor) — is recorded
+  (30 days, capped). Tiles and the Health report show uptime computed
+  from recorded checks only; no recorded checks means no percentage,
+  never an invented one. A status change (online/degraded/offline)
+  writes an activity entry and can alert: `HORIZON_ALERT_WEBHOOK_URL`
+  receives a JSON POST (`app.status_changed` / `app.recovered`),
+  HMAC-SHA256 signed in `x-horizon-signature` when
+  `HORIZON_ALERT_WEBHOOK_SECRET` is set (both environment-only, never
+  shown in Settings), and `HORIZON_ALERT_EMAIL=1` emails administrators
+  when mail sending is configured. The first recorded check is a
+  baseline and never alerts. `GET /api/horizon/health-history`
+  (signed in) returns per-app summaries and recorded checks.
 - Deep status (v0.4): optional per-app status endpoint
   (`HORIZON_APP_<APP>_STATUS_PATH`, or Settings > Suite setup) reporting
   `{attention, metrics}` — tiles show the app-reported attention count,
