@@ -17,8 +17,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createStore, newId } from './store.mjs';
 import { mailConfigFromEnv, mailStatus, sendMail } from './mailer.mjs';
+import {
+  HISTORY_SETTING_KEY, alertPayload, appendHistory, createMonitor,
+  historyEntry, signWebhookBody, summarizeHistory,
+} from './monitor.mjs';
 
-export const VERSION = '0.7.2';
+export const VERSION = '0.8.0';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -394,6 +398,110 @@ export async function createHorizonServer(options = {}) {
     probeCache.set('__novacloud', { at: Date.now(), key: env.NOVACLOUD_URL, tile: result });
     return result;
   }
+
+  // v0.8 health monitoring: every real probe (dashboard or background
+  // monitor) is recorded; uptime comes from recorded checks only.
+  // Status changes write activity and, when configured, fire a signed
+  // webhook (HORIZON_ALERT_WEBHOOK_URL/_SECRET, environment-only) and
+  // an email to administrators (HORIZON_ALERT_EMAIL=1, needs mail).
+  const alertWebhookUrl = env.HORIZON_ALERT_WEBHOOK_URL || '';
+  const alertEmail = env.HORIZON_ALERT_EMAIL === '1' || env.HORIZON_ALERT_EMAIL === 'true';
+  let historyCache = null;
+  let historyWrite = Promise.resolve();
+  async function loadHistory() {
+    if (!historyCache) {
+      const saved = await store.getSetting(HISTORY_SETTING_KEY);
+      historyCache = Array.isArray(saved) ? saved : [];
+    }
+    return historyCache;
+  }
+  async function sendTransitionAlerts(transition) {
+    const title = transition.recovered
+      ? `${transition.name} recovered (online)`
+      : `${transition.name} is ${transition.to}`;
+    const detail = `Status changed ${transition.from} -> ${transition.to} at ${transition.at}.`;
+    await activity(null, 'health', title, detail);
+    if (alertWebhookUrl) {
+      try {
+        const body = JSON.stringify(alertPayload(transition, VERSION));
+        const signature = signWebhookBody(body, env.HORIZON_ALERT_WEBHOOK_SECRET || '');
+        await fetchImpl(alertWebhookUrl, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json',
+            ...(signature ? { 'x-horizon-signature': signature } : {}) },
+          body, signal: AbortSignal.timeout(5000),
+        });
+      } catch (error) {
+        console.error('[horizon] alert webhook failed:', error.message);
+      }
+    }
+    if (alertEmail && mail.configured) {
+      try {
+        const admins = (await store.listUsers())
+          .filter((u) => u.role === 'admin' && !u.disabled && u.email);
+        for (const admin of admins) {
+          await sendHorizonMail({
+            to: admin.email,
+            subject: `Nova Horizon: ${title}`,
+            text: [`Hello ${admin.displayName || admin.email},`, '', detail, '',
+              'Open Nova Horizon for live suite status.', '',
+              'Nova Horizon — Endless solutions. Endless support.'].join('\n'),
+          });
+        }
+      } catch (error) {
+        console.error('[horizon] alert email failed:', error.message);
+      }
+    }
+  }
+  function recordProbes(tiles) {
+    const entries = tiles.map((t) => historyEntry(t)).filter(Boolean);
+    if (!entries.length) return Promise.resolve([]);
+    // Serialize writes so a dashboard load and a monitor tick cannot
+    // overwrite each other's history.
+    historyWrite = historyWrite.then(async () => {
+      const current = await loadHistory();
+      const result = appendHistory(current, entries);
+      historyCache = result.entries;
+      if (result.appended.length) {
+        await store.setSetting(HISTORY_SETTING_KEY, result.entries);
+      }
+      for (const transition of result.transitions) {
+        await sendTransitionAlerts(transition);
+      }
+      return result.transitions;
+    }).catch((error) => {
+      console.error('[horizon] health history failed:', error.message);
+      return [];
+    });
+    return historyWrite;
+  }
+  async function monitorRunOnce() {
+    const config = await suiteConfig();
+    const tiles = await Promise.all(
+      SUITE_APPS.map(([k, n]) => probeTile(k, n, config, true)));
+    const novaCloud = await probeNovaCloud(true);
+    const recorded = [...tiles];
+    if (novaCloud.configured) {
+      recorded.push({ kind: 'novacloud', name: 'NovaCloud',
+        status: novaCloud.reachable ? 'online' : 'offline',
+        latencyMs: novaCloud.latencyMs, httpStatus: novaCloud.httpStatus ?? null,
+        checkedAt: novaCloud.checkedAt });
+    }
+    const transitions = await recordProbes(recorded);
+    return { checked: recorded.filter((t) => t.status !== 'not-configured').length,
+      transitions };
+  }
+  const monitor = createMonitor({
+    intervalSeconds: options.monitorIntervalSeconds
+      ?? env.HORIZON_MONITOR_INTERVAL_SECONDS ?? 300,
+    runOnce: monitorRunOnce,
+  });
+  const monitoringStatus = () => ({
+    enabled: monitor.enabled,
+    intervalSeconds: monitor.intervalSeconds,
+    webhookConfigured: Boolean(alertWebhookUrl),
+    emailAlerts: Boolean(alertEmail && mail.configured),
+  });
 
   const novagate = {
     issuer: env.NOVAGATE_ISSUER || '',
@@ -821,6 +929,9 @@ export async function createHorizonServer(options = {}) {
             Promise.all(SUITE_APPS.map(([k, n]) => probeTile(k, n, config, refresh))),
             probeNovaCloud(refresh),
           ]);
+          await recordProbes(tiles);
+          const history = await loadHistory();
+          for (const tile of tiles) tile.history = summarizeHistory(history, tile.kind);
           const online = tiles.filter((t) => t.status === 'online').length;
           const configured = tiles.filter((t) => t.status !== 'not-configured').length;
           const needsAttention = [];
@@ -870,6 +981,9 @@ export async function createHorizonServer(options = {}) {
                 value: `${novaCloud.summary.hostsOnline ?? '—'} of ${novaCloud.summary.hosts ?? '—'} hosts · ${novaCloud.summary.vms ?? '—'} VMs · ${novaCloud.summary.containers ?? '—'} containers · ${novaCloud.summary.networks ?? '—'} networks`,
               }] : []),
               { label: 'Mail sending', value: mail.configured ? 'Configured' : 'Not configured' },
+              { label: 'Health monitoring', value: monitor.enabled
+                ? `Every ${monitor.intervalSeconds}s${alertWebhookUrl ? ' · webhook alerts' : ''}${alertEmail && mail.configured ? ' · email alerts' : ''}`
+                : 'Dashboard checks only' },
               { label: 'Storage', value: store.kind === 'postgresql' ? 'PostgreSQL' : 'Local file (configure PostgreSQL)' },
             ],
             infrastructure: {
@@ -927,6 +1041,7 @@ export async function createHorizonServer(options = {}) {
           return send(res, 200, {
             workspaceName: await workspaceNameFor(user),
             mail: mailStatus(env),
+            monitoring: monitoringStatus(),
             apps: SUITE_APPS.map(([kind, name]) => ({ kind, name, ...config[kind] })),
             users: users.map((u) => ({
               ...publicUser(u), createdAt: u.createdAt || null,
@@ -1083,6 +1198,24 @@ export async function createHorizonServer(options = {}) {
           return send(res, 200, { user: publicUser(updated) });
         }
 
+        if (route === 'GET /api/horizon/health-history') {
+          const kind = url.searchParams.get('kind') || '';
+          const limit = Math.min(500, Math.max(1,
+            Number(url.searchParams.get('limit')) || 100));
+          const history = await loadHistory();
+          const kinds = [...SUITE_APPS.map(([k]) => k), 'novacloud'];
+          if (kind && !kinds.includes(kind)) {
+            return send(res, 400, { error: 'Unknown Nova app.' });
+          }
+          const rows = history.filter((e) => !kind || e.kind === kind);
+          return send(res, 200, {
+            monitoring: monitoringStatus(),
+            summaries: Object.fromEntries(kinds.map((k) => [
+              k, summarizeHistory(history, k)])),
+            entries: rows.slice(-limit).reverse(),
+          });
+        }
+
         if (route === 'GET /api/horizon/about') {
           return send(res, 200, {
             product: 'Nova Horizon', version: VERSION,
@@ -1166,7 +1299,7 @@ export async function createHorizonServer(options = {}) {
   };
   const server = tlsOptions ? httpsCreateServer(tlsOptions, handler) : httpCreateServer(handler);
 
-  return { server, store, tls: Boolean(tlsOptions) };
+  return { server, store, tls: Boolean(tlsOptions), monitor };
 }
 
 async function verifyIdToken(idToken, disc, novagate) {

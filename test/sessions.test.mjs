@@ -26,7 +26,7 @@ const post = (base, route, body, cookie, ua) => fetch(`${base}${route}`, {
 const cookieOf = (res) => res.headers.get('set-cookie').split(';')[0];
 
 test('v0.6 sessions: list devices, revoke one, revoke others, logout revokes', async (t) => {
-  assert.equal(VERSION, '0.7.2');
+  assert.equal(VERSION, '0.8.0');
   const dir = await mkdtemp(path.join(os.tmpdir(), 'horizon-sessions-'));
   const store = new JsonStore(path.join(dir, 'horizon.json'));
   await store.init();

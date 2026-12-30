@@ -29,6 +29,8 @@ interface Tile {
   attention?: number | null;
   metrics?: Record<string, number | string> | null;
   deepStatusConfigured?: boolean;
+  history?: { checks: number; uptimePct: number | null;
+    lastChangeAt: string | null; consecutiveFailures: number } | null;
 }
 interface HorizonHome {
   user: { id: string; email: string; displayName: string; role: string };
@@ -850,6 +852,9 @@ export default function HorizonApp() {
                           {tile.detail}
                           {typeof tile.attention === 'number' && tile.attention > 0
                             ? ` · ${tile.attention} needing attention` : ''}
+                          {tile.history && tile.history.checks >= 2
+                            && typeof tile.history.uptimePct === 'number'
+                            ? ` · ${tile.history.uptimePct}% up (${tile.history.checks} checks)` : ''}
                         </span>
                       </span>
                     </button>
@@ -938,6 +943,11 @@ export default function HorizonApp() {
                       {tile.ssoConfigured ? ' · SSO launch' : ''}
                       {typeof tile.attention === 'number' ? ` · ${tile.attention} needing attention` : ''}
                       {tile.metrics ? ` · ${Object.entries(tile.metrics).map(([k, v]) => `${k}: ${v}`).join(' · ')}` : ''}
+                      {tile.history && tile.history.checks >= 2
+                        && typeof tile.history.uptimePct === 'number'
+                        ? ` · ${tile.history.uptimePct}% up over ${tile.history.checks} recorded checks` : ''}
+                      {tile.history && tile.history.consecutiveFailures > 0
+                        ? ` · ${tile.history.consecutiveFailures} failed check(s) in a row` : ''}
                     </span>
                   </div>
                 ))}
