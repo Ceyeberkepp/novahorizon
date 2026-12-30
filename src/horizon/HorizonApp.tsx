@@ -26,6 +26,9 @@ interface Tile {
   ssoConfigured?: boolean;
   latencyMs?: number | null;
   appVersion?: string | null;
+  attention?: number | null;
+  metrics?: Record<string, number | string> | null;
+  deepStatusConfigured?: boolean;
 }
 interface HorizonHome {
   user: { id: string; email: string; displayName: string; role: string };
@@ -34,7 +37,12 @@ interface HorizonHome {
   tiles: Tile[];
   needsAttention: Array<{ severity: string; title: string; detail: string }>;
   suiteHealth: Array<{ label: string; value: string }>;
-  infrastructure: { label: string; detail: string };
+  infrastructure: {
+    label: string; detail: string;
+    summary?: { hosts: number | null; hostsOnline: number | null; vms: number | null;
+      containers: number | null; networks: number | null; volumes: number | null;
+      tenants: number | null } | null;
+  };
   termsAccepted: boolean;
 }
 
@@ -84,7 +92,7 @@ export default function HorizonApp() {
   const [novagate, setNovagate] = useState<Record<string, any> | null>(null);
   const [adminConfig, setAdminConfig] = useState<any>(null);
   const [workspaceInput, setWorkspaceInput] = useState('');
-  const [appInputs, setAppInputs] = useState<Record<string, { url: string; health: string; launchPath: string; sso: boolean }>>({});
+  const [appInputs, setAppInputs] = useState<Record<string, { url: string; health: string; launchPath: string; sso: boolean; statusPath: string }>>({});
   const [personEmail, setPersonEmail] = useState('');
   const [personName, setPersonName] = useState('');
   const [personRole, setPersonRole] = useState<'member' | 'admin'>('member');
@@ -139,6 +147,7 @@ export default function HorizonApp() {
           a.kind, {
             url: a.url || '', health: a.health || '/api/health',
             launchPath: a.launchPath || '', sso: Boolean(a.sso),
+            statusPath: a.statusPath || '',
           },
         ])));
       }).catch(() => undefined);
@@ -514,6 +523,7 @@ export default function HorizonApp() {
                               health: prev[app.kind]?.health || '/api/health',
                               launchPath: prev[app.kind]?.launchPath || '',
                               sso: Boolean(prev[app.kind]?.sso),
+                              statusPath: prev[app.kind]?.statusPath || '',
                               url: e.target.value,
                             },
                           }))} />
@@ -527,6 +537,7 @@ export default function HorizonApp() {
                               url: prev[app.kind]?.url || '',
                               launchPath: prev[app.kind]?.launchPath || '',
                               sso: Boolean(prev[app.kind]?.sso),
+                              statusPath: prev[app.kind]?.statusPath || '',
                               health: e.target.value,
                             },
                           }))} />
@@ -541,6 +552,7 @@ export default function HorizonApp() {
                               url: prev[app.kind]?.url || '',
                               health: prev[app.kind]?.health || '/api/health',
                               sso: Boolean(prev[app.kind]?.sso),
+                              statusPath: prev[app.kind]?.statusPath || '',
                               launchPath: e.target.value,
                             },
                           }))} />
@@ -555,6 +567,22 @@ export default function HorizonApp() {
                               health: prev[app.kind]?.health || '/api/health',
                               launchPath: prev[app.kind]?.launchPath || '',
                               sso: e.target.checked,
+                              statusPath: prev[app.kind]?.statusPath || '',
+                            },
+                          }))} />
+                      </label>
+                      <label className="hz-field">
+                        <span>{app.name} status path (attention/metrics)</span>
+                        <input value={appInputs[app.kind]?.statusPath || ''}
+                          placeholder="/api/horizon/status"
+                          onChange={(e) => setAppInputs((prev) => ({
+                            ...prev,
+                            [app.kind]: {
+                              url: prev[app.kind]?.url || '',
+                              health: prev[app.kind]?.health || '/api/health',
+                              launchPath: prev[app.kind]?.launchPath || '',
+                              sso: Boolean(prev[app.kind]?.sso),
+                              statusPath: e.target.value,
                             },
                           }))} />
                       </label>
@@ -735,6 +763,8 @@ export default function HorizonApp() {
                         <span className="hz-tile-detail">
                           <span className={`hz-status-dot hz-status-${tile.status}`} aria-hidden="true" />
                           {tile.detail}
+                          {typeof tile.attention === 'number' && tile.attention > 0
+                            ? ` · ${tile.attention} needing attention` : ''}
                         </span>
                       </span>
                     </button>
@@ -777,6 +807,14 @@ export default function HorizonApp() {
                 <aside className="hz-panel hz-panel-infra">
                   <h2><Server size={17} /> {home.infrastructure.label}</h2>
                   <p className="hz-muted">{home.infrastructure.detail}</p>
+                  {home.infrastructure.summary && (
+                    <p className="hz-muted">
+                      {home.infrastructure.summary.hostsOnline ?? '—'} of {home.infrastructure.summary.hosts ?? '—'} hosts online
+                      {' · '}{home.infrastructure.summary.vms ?? '—'} VMs
+                      {' · '}{home.infrastructure.summary.containers ?? '—'} containers
+                      {' · '}{home.infrastructure.summary.networks ?? '—'} networks
+                    </p>
+                  )}
                 </aside>
               </section>
             )}
@@ -813,6 +851,8 @@ export default function HorizonApp() {
                       {typeof tile.latencyMs === 'number' ? ` · ${tile.latencyMs} ms` : ''}
                       {tile.appVersion ? ` · v${tile.appVersion}` : ''}
                       {tile.ssoConfigured ? ' · SSO launch' : ''}
+                      {typeof tile.attention === 'number' ? ` · ${tile.attention} needing attention` : ''}
+                      {tile.metrics ? ` · ${Object.entries(tile.metrics).map(([k, v]) => `${k}: ${v}`).join(' · ')}` : ''}
                     </span>
                   </div>
                 ))}

@@ -369,3 +369,75 @@ test('v0.3 suite integration: deep probes, cache, SSO launch, NovaCloud link', a
   });
   assert.equal(res.status, 400);
 });
+
+test('v0.4 deep status: app attention/metrics, NovaCloud summary, token never exposed', async (t) => {
+  const seenAuth = [];
+  const appServer = createServer((req, res) => {
+    seenAuth.push([req.url, req.headers.authorization || null]);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (req.url === '/api/horizon/status') {
+      res.end(JSON.stringify({ attention: 3, metrics: { endpoints: 42, alerts: 3, note: 'x'.repeat(200) } }));
+    } else if (req.url === '/api/horizon/infra-summary') {
+      res.end(JSON.stringify({ ok: true, hosts: 2, hostsOnline: 1, vms: 5, containers: 7, networks: 3, volumes: 4, tenants: 2, attention: 0 }));
+    } else {
+      res.end('{"ok":true,"version":"9.9.9"}');
+    }
+  });
+  await new Promise((r) => appServer.listen(0, r));
+  t.after(() => appServer.close());
+  const appUrl = `http://127.0.0.1:${appServer.address().port}`;
+
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'horizon-'));
+  const store = new JsonStore(path.join(dir, 'horizon.json'));
+  await store.init();
+  const { server, base } = await start({
+    store,
+    env: {
+      SESSION_SECRET: 'test-secret',
+      HORIZON_APP_HORUS_URL: appUrl,
+      HORIZON_APP_HORUS_STATUS_PATH: '/api/horizon/status',
+      HORIZON_APP_HORUS_STATUS_TOKEN: 'horus-status-secret',
+      NOVACLOUD_URL: appUrl,
+      NOVACLOUD_STATUS_TOKEN: 'novacloud-summary-secret',
+    },
+  });
+  t.after(() => server.close());
+
+  let res = await fetch(`${base}/api/setup`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'admin@example.com', password: 'long-password-1', displayName: 'Admin' }),
+  });
+  assert.equal(res.status, 201);
+  const cookie = res.headers.get('set-cookie').split(';')[0];
+
+  res = await fetch(`${base}/api/horizon/home?refresh=1`, { headers: { cookie } });
+  const body = await res.json();
+  const horus = body.tiles.find((x) => x.kind === 'horus');
+  assert.equal(horus.status, 'online');
+  assert.equal(horus.attention, 3);
+  assert.equal(horus.metrics.endpoints, 42);
+  assert.equal(horus.metrics.note.length, 60); // bounded
+  assert.ok(body.needsAttention.some((x) => /Eye of Horus reports 3/.test(x.title)));
+  assert.equal(body.infrastructure.summary.vms, 5);
+  assert.equal(body.infrastructure.summary.containers, 7);
+  assert.ok(body.suiteHealth.some((x) => x.label === 'NovaCloud infrastructure' && /5 VMs/.test(x.value)));
+  assert.ok(seenAuth.some(([url, auth]) => url === '/api/horizon/status' && auth === 'Bearer horus-status-secret'));
+  assert.ok(seenAuth.some(([url, auth]) => url === '/api/horizon/infra-summary' && auth === 'Bearer novacloud-summary-secret'));
+  assert.ok(!JSON.stringify(body).includes('horus-status-secret'));
+  assert.ok(!JSON.stringify(body).includes('novacloud-summary-secret'));
+
+  // Admin config reports token presence only, and statusPath persists.
+  res = await fetch(`${base}/api/horizon/admin/config`, { headers: { cookie } });
+  const cfg = await res.json();
+  const horusCfg = cfg.apps.find((a) => a.kind === 'horus');
+  assert.equal(horusCfg.statusPath, '/api/horizon/status');
+  assert.equal(horusCfg.statusTokenConfigured, true);
+  assert.ok(!JSON.stringify(cfg).includes('horus-status-secret'));
+
+  res = await fetch(`${base}/api/horizon/admin/apps`, {
+    method: 'PUT', headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ apps: { horus: { url: appUrl, health: '/api/health', statusPath: 'https://evil.example/x' } } }),
+  });
+  assert.equal(res.status, 400);
+  assert.equal(VERSION, '0.4.0');
+});
