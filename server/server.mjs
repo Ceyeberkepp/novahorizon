@@ -16,7 +16,7 @@ import { fileURLToPath } from 'node:url';
 import { createStore, newId } from './store.mjs';
 import { mailConfigFromEnv, mailStatus, sendMail } from './mailer.mjs';
 
-export const VERSION = '0.5.0';
+export const VERSION = '0.6.0';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -149,13 +149,40 @@ export async function createHorizonServer(options = {}) {
     } catch { return null; }
   };
 
-  const sessionCookie = (user, extra = '') => {
-    const token = sign({
-      sub: user.id, sv: user.sessionVersion || 1,
-      exp: Date.now() + 7 * 24 * 3600 * 1000, ...JSON.parse(extra || '{}'),
+  // Server-side session registry (v0.6): every sign-in creates a session
+  // record the user can see and revoke in Settings > Account security.
+  // The cookie still carries the signed payload; the record is what makes
+  // per-device sign-out real. Pre-v0.6 cookies without a session id stay
+  // valid until they expire (upgrade path) and are reported as legacy.
+  const SESSION_TTL_MS = 7 * 24 * 3600 * 1000;
+  const MAX_SESSIONS_PER_USER = 20;
+  const clientIp = (req) => String(
+    req.headers['x-forwarded-for'] || req.socket.remoteAddress || '',
+  ).split(',')[0].trim().slice(0, 64) || null;
+
+  async function issueSession(user, req, authMethod = 'password') {
+    const active = await store.listSessions(user.id);
+    // Bound growth: oldest sessions beyond the cap are revoked first.
+    for (const old of active.slice(MAX_SESSIONS_PER_USER - 1)) {
+      await store.revokeSession(old.id, user.id);
+    }
+    const now = new Date();
+    const record = await store.createSession({
+      id: newId(), userId: user.id,
+      createdAt: now.toISOString(), lastSeenAt: now.toISOString(),
+      expiresAt: new Date(now.getTime() + SESSION_TTL_MS).toISOString(),
+      ip: clientIp(req),
+      userAgent: String(req.headers['user-agent'] || '').slice(0, 200) || null,
+      authMethod,
     });
-    return `horizon_session=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${7 * 24 * 3600}`;
-  };
+    const token = sign({
+      sub: user.id, sv: user.sessionVersion || 1, sid: record.id,
+      exp: now.getTime() + SESSION_TTL_MS,
+    });
+    return `horizon_session=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=${SESSION_TTL_MS / 1000}`;
+  }
+  const clearSessionCookie =
+    'horizon_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0';
 
   async function currentUser(req) {
     const cookie = req.headers.cookie || '';
@@ -164,6 +191,15 @@ export async function createHorizonServer(options = {}) {
     if (!payload?.sub) return null;
     const user = await store.getUserById(payload.sub);
     if (!user || user.disabled || (user.sessionVersion || 1) !== payload.sv) return null;
+    if (payload.sid) {
+      const record = await store.getSession(payload.sid);
+      if (!record || record.userId !== user.id || record.revokedAt
+        || new Date(record.expiresAt).getTime() <= Date.now()) return null;
+      // Last-seen is throttled so ordinary requests do not write storage.
+      if (Date.now() - new Date(record.lastSeenAt).getTime() > 5 * 60 * 1000) {
+        await store.touchSession(record.id, new Date().toISOString());
+      }
+    }
     return { user, payload };
   }
 
@@ -433,7 +469,8 @@ export async function createHorizonServer(options = {}) {
           createdAt: new Date().toISOString(),
         });
         await activity(user, 'setup', 'Nova Horizon instance set up', user.email);
-        return send(res, 201, { user: publicUser(user) }, { 'set-cookie': sessionCookie(user) });
+        return send(res, 201, { user: publicUser(user) },
+          { 'set-cookie': await issueSession(user, req, 'setup') });
       }
 
       if (route === 'POST /api/auth/login') {
@@ -455,12 +492,17 @@ export async function createHorizonServer(options = {}) {
         }
         loginAttempts.delete(key);
         await activity(user, 'login', 'Signed in', user.email);
-        return send(res, 200, { user: publicUser(user) }, { 'set-cookie': sessionCookie(user) });
+        return send(res, 200, { user: publicUser(user) },
+          { 'set-cookie': await issueSession(user, req, 'password') });
       }
 
       if (route === 'POST /api/auth/logout') {
-        return send(res, 200, { ok: true },
-          { 'set-cookie': 'horizon_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0' });
+        const match = (req.headers.cookie || '').match(/horizon_session=([^;]+)/);
+        const payload = match && unsign(decodeURIComponent(match[1]));
+        if (payload?.sid && payload?.sub) {
+          await store.revokeSession(payload.sid, payload.sub);
+        }
+        return send(res, 200, { ok: true }, { 'set-cookie': clearSessionCookie });
       }
 
       if (route === 'POST /api/auth/forgot-password') {
@@ -526,6 +568,7 @@ export async function createHorizonServer(options = {}) {
           passwordHash: hashPassword(newPassword), resetTokenHash: null,
           resetExpiresAt: null, sessionVersion: (user.sessionVersion || 1) + 1,
         });
+        await store.revokeUserSessions(user.id);
         return send(res, 200, { message: 'Password updated. Sign in with your new password.' });
       }
 
@@ -609,7 +652,7 @@ export async function createHorizonServer(options = {}) {
         await activity(user, 'login', 'Signed in with NovaGate', email);
         res.writeHead(302, {
           location: '/',
-          'set-cookie': [sessionCookie(user),
+          'set-cookie': [await issueSession(user, req, 'novagate'),
             'horizon_oidc=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0'],
         });
         return res.end();
@@ -623,6 +666,54 @@ export async function createHorizonServer(options = {}) {
 
         if (route === 'GET /api/auth/me') return send(res, 200, { user: publicUser(user) });
 
+        if (route === 'GET /api/auth/sessions') {
+          const sessions = await store.listSessions(user.id);
+          return send(res, 200, {
+            legacyCurrent: !session.payload.sid,
+            sessions: sessions.map((record) => ({
+              id: record.id,
+              createdAt: record.createdAt, lastSeenAt: record.lastSeenAt,
+              expiresAt: record.expiresAt, ip: record.ip,
+              userAgent: record.userAgent, authMethod: record.authMethod,
+              current: record.id === session.payload.sid,
+            })),
+          });
+        }
+
+        if (route === 'POST /api/auth/sessions/revoke-others') {
+          await readJson(req);
+          if (session.payload.sid) {
+            const revoked = await store.revokeUserSessions(user.id, session.payload.sid);
+            await activity(user, 'security', 'Signed out other devices', `${revoked} session(s)`);
+            return send(res, 200, { ok: true, revoked });
+          }
+          // Legacy (pre-registry) cookie: bump the session version so old
+          // cookies die, revoke registered sessions, and hand this device
+          // a fresh registered session so it stays signed in.
+          const updated = await store.updateUser(user.id, {
+            sessionVersion: (user.sessionVersion || 1) + 1,
+          });
+          const revoked = await store.revokeUserSessions(user.id);
+          await activity(user, 'security', 'Signed out other devices', `${revoked} session(s) + legacy cookies`);
+          return send(res, 200, { ok: true, revoked },
+            { 'set-cookie': await issueSession(updated, req, 'password') });
+        }
+
+        const sessionRevokeMatch = url.pathname.match(
+          /^\/api\/auth\/sessions\/([^/]+)\/revoke$/);
+        if (req.method === 'POST' && sessionRevokeMatch) {
+          await readJson(req);
+          const targetId = decodeURIComponent(sessionRevokeMatch[1]);
+          const revoked = await store.revokeSession(targetId, user.id);
+          if (!revoked) return send(res, 404, { error: 'That session was not found or is already signed out.' });
+          await activity(user, 'security', 'Session signed out', targetId === session.payload.sid ? 'current device' : 'another device');
+          if (targetId === session.payload.sid) {
+            return send(res, 200, { ok: true, current: true },
+              { 'set-cookie': clearSessionCookie });
+          }
+          return send(res, 200, { ok: true, current: false });
+        }
+
         if (route === 'POST /api/auth/change-password') {
           const { currentPassword, newPassword } = await readJson(req);
           if (!verifyPassword(currentPassword, user.passwordHash)) {
@@ -635,8 +726,12 @@ export async function createHorizonServer(options = {}) {
             passwordHash: hashPassword(newPassword), mustChangePassword: false,
             sessionVersion: (user.sessionVersion || 1) + 1,
           });
+          // Changing the password signs out every other device; this
+          // device gets a fresh registered session.
+          await store.revokeUserSessions(user.id);
           await activity(user, 'security', 'Password changed', user.email);
-          return send(res, 200, { ok: true }, { 'set-cookie': sessionCookie(updated) });
+          return send(res, 200, { ok: true },
+            { 'set-cookie': await issueSession(updated, req, 'password') });
         }
 
         if (route === 'POST /api/auth/email-verification/request') {
@@ -969,6 +1064,7 @@ export async function createHorizonServer(options = {}) {
             disabled: Boolean(disabled),
             sessionVersion: (target.sessionVersion || 1) + (disabled ? 1 : 0),
           });
+          if (disabled) await store.revokeUserSessions(target.id);
           await activity(user, 'security',
             disabled ? 'Account disabled' : 'Account enabled', target.email);
           return send(res, 200, { user: publicUser(updated) });

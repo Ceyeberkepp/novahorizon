@@ -110,6 +110,13 @@ first boot:
 
 Local accounts support scrypt passwords, TOTP two-factor authentication,
 login rate limiting, password change, and recorded terms acceptance.
+Sessions are registered server-side (v0.6): Settings > Account security
+lists signed-in devices (sign-in method, IP, since) and can sign out one
+device or all other devices; logout, password change/reset and account
+disable revoke sessions server-side, so a copied cookie stops working.
+Sessions expire after 7 days and are capped at 20 per account (oldest
+revoked first). Cookies issued before v0.6 stay valid until they expire
+and are shown as a legacy sign-in.
 Email verification/reset delivery sends through the configured SMTP
 server (NovaMail submission works) and says so plainly until configured.
 

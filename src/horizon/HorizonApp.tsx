@@ -98,6 +98,7 @@ export default function HorizonApp() {
   const [personRole, setPersonRole] = useState<'member' | 'admin'>('member');
   const [personPassword, setPersonPassword] = useState('');
   const [resetLink, setResetLink] = useState('');
+  const [sessions, setSessions] = useState<any>(null);
 
   const loadHome = useCallback(async () => {
     const res = await fetch('/api/horizon/home');
@@ -137,6 +138,9 @@ export default function HorizonApp() {
       fetch('/api/terms/current').then(async (r) => { if (r.ok) setTerms(await r.json()); }).catch(() => undefined);
       fetch('/api/auth/me').then(async (r) => {
         if (r.ok) setSecurity((await r.json()).user);
+      }).catch(() => undefined);
+      fetch('/api/auth/sessions').then(async (r) => {
+        if (r.ok) setSessions(await r.json());
       }).catch(() => undefined);
       fetch('/api/horizon/admin/config').then(async (r) => {
         if (!r.ok) { setAdminConfig(null); return; }
@@ -261,6 +265,18 @@ export default function HorizonApp() {
         setNotice('Two-factor authentication is off.');
         const me = await fetch('/api/auth/me').then((r) => r.json()).catch(() => ({}));
         setSecurity(me.user || security);
+      } else if (action === 'revoke-others') {
+        const data = await authPost('/api/auth/sessions/revoke-others', {});
+        setNotice(data.revoked
+          ? `Signed out ${data.revoked} other device(s).`
+          : 'No other devices were signed in.');
+        const res = await fetch('/api/auth/sessions');
+        if (res.ok) setSessions(await res.json());
+      } else if (action.startsWith('revoke-session:')) {
+        await authPost(`/api/auth/sessions/${action.slice('revoke-session:'.length)}/revoke`, {});
+        setNotice('That device is signed out.');
+        const res = await fetch('/api/auth/sessions');
+        if (res.ok) setSessions(await res.json());
       } else if (action === 'change-password') {
         await authPost('/api/auth/change-password', { currentPassword: password, newPassword });
         setNewPassword('');
@@ -743,6 +759,48 @@ export default function HorizonApp() {
                       </button>
                     )}
                   </div>
+                  <div className="hz-health-row">
+                    <span>Signed-in devices</span>
+                    <span className="hz-muted">
+                      {sessions
+                        ? `${sessions.sessions.length} active session(s)`
+                        : 'Loading…'}
+                    </span>
+                  </div>
+                  {sessions?.legacyCurrent && (
+                    <p className="hz-muted">
+                      This device signed in before session tracking; signing
+                      out other devices will also retire that older sign-in.
+                    </p>
+                  )}
+                  {(sessions?.sessions || []).map((record: any) => (
+                    <div className="hz-health-row" key={record.id}>
+                      <span>
+                        {record.current ? 'This device' : 'Device'}
+                        {' · '}
+                        <span className="hz-muted">
+                          {record.authMethod === 'novagate' ? 'NovaGate' : 'Password'}
+                          {record.ip ? ` · ${record.ip}` : ''}
+                          {' · since '}
+                          {new Date(record.createdAt).toLocaleString()}
+                        </span>
+                      </span>
+                      {!record.current && (
+                        <button className="hz-link"
+                          onClick={() => void securityAction(`revoke-session:${record.id}`)}>
+                          Sign out
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                  {sessions && sessions.sessions.some((record: any) => !record.current) && (
+                    <div className="hz-security-actions">
+                      <button className="hz-primary hz-primary-inline"
+                        onClick={() => void securityAction('revoke-others')}>
+                        Sign out other devices
+                      </button>
+                    </div>
+                  )}
                 </>
               ) : <p className="hz-muted">Loading…</p>}
             </div>
