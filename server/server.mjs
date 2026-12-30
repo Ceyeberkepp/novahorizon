@@ -18,7 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { createStore, newId } from './store.mjs';
 import { mailConfigFromEnv, mailStatus, sendMail } from './mailer.mjs';
 
-export const VERSION = '0.7.1';
+export const VERSION = '0.7.2';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {

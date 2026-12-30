@@ -13,7 +13,7 @@
 # PostgreSQL tuned small (64 MB shared buffers, 20 connections).
 set -eu
 
-VERSION="0.7.1"
+VERSION="0.7.2"
 REPO="Ceyeberkepp/novahorizon"
 APP_DIR="${HORIZON_HOME:-/opt/nova-horizon}"
 WANTED_PORT="${PORT:-3000}"
@@ -171,6 +171,7 @@ elif [ "${HORIZON_PG:-auto}" != "off" ]; then
       cat >> "$PGDATA/postgresql.conf" <<EOF
 # Nova Horizon small-container tuning
 listen_addresses = '127.0.0.1'
+unix_socket_directories = '$PGDATA'
 port = $PG_PORT
 shared_buffers = 64MB
 max_connections = 20
