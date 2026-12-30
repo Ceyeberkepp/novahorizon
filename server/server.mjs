@@ -14,8 +14,9 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createStore, newId } from './store.mjs';
+import { mailConfigFromEnv, mailStatus, sendMail } from './mailer.mjs';
 
-export const VERSION = '0.4.0';
+export const VERSION = '0.5.0';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -124,6 +125,11 @@ export async function createHorizonServer(options = {}) {
   const secret = env.SESSION_SECRET || randomBytes(32).toString('hex');
   const fetchImpl = options.fetchImpl || fetch;
   const loginAttempts = new Map(); // ip+login -> {count, until}
+  const mail = mailConfigFromEnv(env);
+  const publicBase = (req) => mail.publicUrl
+    || `${String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim()}://${req.headers.host}`;
+  const sendHorizonMail = (message) => sendMail(mail, message,
+    options.mailConnect ? { connect: options.mailConnect } : {});
 
   const sign = (payload) => {
     const body = b64url(JSON.stringify(payload));
@@ -406,6 +412,7 @@ export async function createHorizonServer(options = {}) {
           setupRequired: (await store.countUsers()) === 0,
           adminTotpRequired: env.HORIZON_ADMIN_TOTP_REQUIRED === 'true',
           externalOidc: { configured: novagate.configured, label: novagate.label },
+          mail: { configured: mail.configured },
           store: store.kind,
         });
       }
@@ -457,10 +464,49 @@ export async function createHorizonServer(options = {}) {
       }
 
       if (route === 'POST /api/auth/forgot-password') {
-        await readJson(req);
-        // Honest: no mail sender is configured inside Horizon itself.
+        const { email } = await readJson(req);
+        if (!mail.configured) {
+          // Honest: no mail sender is configured inside Horizon itself.
+          return send(res, 200, {
+            message: 'If that account exists, a reset link can be sent once NovaMail/SMTP is configured for this instance. Ask your administrator to reset it meanwhile.',
+          });
+        }
+        const key = `forgot:${req.socket.remoteAddress}:${String(email || '').toLowerCase()}`;
+        const attempt = loginAttempts.get(key);
+        if (!attempt || attempt.until <= Date.now()) {
+          loginAttempts.set(key, { count: 0, until: Date.now() + 60 * 1000 });
+          const user = email ? await store.getUserByLogin(email) : null;
+          if (user && !user.disabled && user.passwordHash) {
+            const token = b64url(randomBytes(32));
+            await store.updateUser(user.id, {
+              resetTokenHash: sha256(token),
+              resetExpiresAt: new Date(Date.now() + 3600 * 1000).toISOString(),
+            });
+            try {
+              await sendHorizonMail({
+                to: user.email,
+                subject: 'Reset your Nova Horizon password',
+                text: [
+                  `Hello ${user.displayName || user.email},`,
+                  '',
+                  'Use this link within 1 hour to reset your Nova Horizon password:',
+                  `${publicBase(req)}/?resetToken=${token}`,
+                  '',
+                  'If you did not ask for this, you can ignore this email.',
+                  '',
+                  'Nova Horizon — Endless solutions. Endless support.',
+                ].join('\n'),
+              });
+              await activity(user, 'security', 'Password reset email sent', user.email);
+            } catch (error) {
+              console.error('[horizon] reset email failed:', error.message);
+              await activity(user, 'security', 'Password reset email failed', error.message.slice(0, 200));
+            }
+          }
+        }
+        // Same answer whether or not the account exists.
         return send(res, 200, {
-          message: 'If that account exists, a reset link can be sent once NovaMail/SMTP is configured for this instance. Ask your administrator to reset it meanwhile.',
+          message: 'If that account exists, a password reset link has been sent to its email address.',
         });
       }
 
@@ -596,9 +642,31 @@ export async function createHorizonServer(options = {}) {
         if (route === 'POST /api/auth/email-verification/request') {
           await readJson(req);
           if (user.emailVerified) return send(res, 200, { message: 'Your email is already verified.' });
-          return send(res, 501, {
-            error: 'Email sending is not configured on this Horizon instance yet (NovaMail/SMTP).',
-          });
+          if (!mail.configured) {
+            return send(res, 501, {
+              error: 'Email sending is not configured on this Horizon instance yet (NovaMail/SMTP).',
+            });
+          }
+          const token = b64url(randomBytes(32));
+          await store.updateUser(user.id, { verifyTokenHash: sha256(token) });
+          try {
+            await sendHorizonMail({
+              to: user.email,
+              subject: 'Verify your Nova Horizon email',
+              text: [
+                `Hello ${user.displayName || user.email},`,
+                '',
+                'Confirm this email address for your Nova Horizon account:',
+                `${publicBase(req)}/?verifyToken=${token}`,
+                '',
+                'Nova Horizon — Endless solutions. Endless support.',
+              ].join('\n'),
+            });
+          } catch (error) {
+            return send(res, 502, { error: `Verification email could not be sent: ${error.message}` });
+          }
+          await activity(user, 'security', 'Verification email sent', user.email);
+          return send(res, 200, { message: 'Verification email sent. Check your inbox.' });
         }
 
         if (route === 'POST /api/auth/totp/enroll') {
@@ -663,6 +731,9 @@ export async function createHorizonServer(options = {}) {
             needsAttention.push({ severity: 'high', title: 'NovaCloud infrastructure needs attention',
               detail: 'NovaCloud reports its compute host(s) offline in its Horizon summary.' });
           }
+          if (user.role === 'admin' && !mail.configured) {
+            needsAttention.push({ severity: 'medium', title: 'Finish mail setup', detail: 'Password-reset and verification emails cannot be sent until SMTP (NovaMail) is configured for this instance. See Settings > Mail.' });
+          }
           if (user.role === 'admin' && configured === 0) {
             needsAttention.push({ severity: 'medium', title: 'Finish suite setup', detail: 'Connect your Nova apps in Settings so their tiles go live.' });
           }
@@ -690,6 +761,7 @@ export async function createHorizonServer(options = {}) {
                 label: 'NovaCloud infrastructure',
                 value: `${novaCloud.summary.hostsOnline ?? '—'} of ${novaCloud.summary.hosts ?? '—'} hosts · ${novaCloud.summary.vms ?? '—'} VMs · ${novaCloud.summary.containers ?? '—'} containers · ${novaCloud.summary.networks ?? '—'} networks`,
               }] : []),
+              { label: 'Mail sending', value: mail.configured ? 'Configured' : 'Not configured' },
               { label: 'Storage', value: store.kind === 'postgresql' ? 'PostgreSQL' : 'Local file (configure PostgreSQL)' },
             ],
             infrastructure: {
@@ -746,6 +818,7 @@ export async function createHorizonServer(options = {}) {
           const users = await store.listUsers();
           return send(res, 200, {
             workspaceName: await workspaceNameFor(user),
+            mail: mailStatus(env),
             apps: SUITE_APPS.map(([kind, name]) => ({ kind, name, ...config[kind] })),
             users: users.map((u) => ({
               ...publicUser(u), createdAt: u.createdAt || null,
@@ -799,6 +872,32 @@ export async function createHorizonServer(options = {}) {
             ok: true,
             apps: SUITE_APPS.map(([kind, name]) => ({ kind, name, ...config[kind] })),
           });
+        }
+
+        if (route === 'POST /api/horizon/admin/mail/test') {
+          if (!adminOnly()) return;
+          await readJson(req);
+          if (!mail.configured) {
+            return send(res, 501, { error: mailStatus(env).detail });
+          }
+          try {
+            await sendHorizonMail({
+              to: user.email,
+              subject: 'Nova Horizon test email',
+              text: [
+                `Hello ${user.displayName || user.email},`,
+                '',
+                'Mail sending works on this Nova Horizon instance.',
+                'Password-reset and email-verification links will be sent from here.',
+                '',
+                'Nova Horizon — Endless solutions. Endless support.',
+              ].join('\n'),
+            });
+          } catch (error) {
+            return send(res, 502, { error: `Test email could not be sent: ${error.message}` });
+          }
+          await activity(user, 'setup', 'Test email sent', user.email);
+          return send(res, 200, { ok: true, message: `Test email sent to ${user.email}.` });
         }
 
         if (route === 'PUT /api/horizon/admin/workspace') {
