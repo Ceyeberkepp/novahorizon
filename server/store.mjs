@@ -44,6 +44,15 @@ const FIELD_TO_COLUMN = {
   verifyTokenHash: 'verify_token_hash', disabled: 'disabled',
 };
 
+function rowToSession(r) {
+  return {
+    id: r.id, userId: r.user_id,
+    createdAt: r.created_at, lastSeenAt: r.last_seen_at,
+    expiresAt: r.expires_at, ip: r.ip, userAgent: r.user_agent,
+    authMethod: r.auth_method, revokedAt: r.revoked_at || null,
+  };
+}
+
 export class PgStore {
   constructor(pool) { this.pool = pool; this.kind = 'postgresql'; }
 
@@ -77,6 +86,19 @@ export class PgStore {
         value TEXT NOT NULL,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
       );
+      CREATE TABLE IF NOT EXISTS horizon_sessions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        expires_at TIMESTAMPTZ NOT NULL,
+        ip TEXT,
+        user_agent TEXT,
+        auth_method TEXT NOT NULL DEFAULT 'password',
+        revoked_at TIMESTAMPTZ
+      );
+      CREATE INDEX IF NOT EXISTS horizon_sessions_user_idx
+        ON horizon_sessions (user_id, created_at DESC);
       CREATE TABLE IF NOT EXISTS horizon_activity (
         id TEXT PRIMARY KEY,
         user_id TEXT,
@@ -166,6 +188,53 @@ export class PgStore {
     return value;
   }
 
+  async createSession(s) {
+    await this.pool.query(
+      `INSERT INTO horizon_sessions
+         (id, user_id, created_at, last_seen_at, expires_at, ip, user_agent, auth_method)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [s.id, s.userId, s.createdAt, s.lastSeenAt, s.expiresAt,
+       s.ip || null, s.userAgent || null, s.authMethod || 'password']);
+    return s;
+  }
+
+  async getSession(id) {
+    const r = await this.pool.query(
+      'SELECT * FROM horizon_sessions WHERE id = $1', [id]);
+    return r.rows[0] ? rowToSession(r.rows[0]) : null;
+  }
+
+  async listSessions(userId) {
+    const r = await this.pool.query(
+      `SELECT * FROM horizon_sessions
+        WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()
+        ORDER BY created_at DESC`, [userId]);
+    return r.rows.map(rowToSession);
+  }
+
+  async touchSession(id, at) {
+    await this.pool.query(
+      'UPDATE horizon_sessions SET last_seen_at = $2 WHERE id = $1 AND revoked_at IS NULL',
+      [id, at]);
+  }
+
+  async revokeSession(id, userId) {
+    const r = await this.pool.query(
+      `UPDATE horizon_sessions SET revoked_at = now()
+        WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL RETURNING id`,
+      [id, userId]);
+    return r.rows.length > 0;
+  }
+
+  async revokeUserSessions(userId, exceptId = null) {
+    const r = await this.pool.query(
+      `UPDATE horizon_sessions SET revoked_at = now()
+        WHERE user_id = $1 AND revoked_at IS NULL
+          AND ($2::text IS NULL OR id <> $2) RETURNING id`,
+      [userId, exceptId]);
+    return r.rows.length;
+  }
+
   async addActivity(entry) {
     await this.pool.query(
       'INSERT INTO horizon_activity (id, user_id, kind, title, detail) VALUES ($1,$2,$3,$4,$5)',
@@ -186,15 +255,16 @@ export class PgStore {
 export class JsonStore {
   constructor(file) {
     this.file = file; this.kind = 'json-file';
-    this.state = { users: [], activity: [], settings: {} };
+    this.state = { users: [], activity: [], settings: {}, sessions: [] };
   }
 
   async init() {
     await mkdir(path.dirname(this.file), { recursive: true });
     try {
-      this.state = { users: [], activity: [], settings: {},
+      this.state = { users: [], activity: [], settings: {}, sessions: [],
         ...JSON.parse(await readFile(this.file, 'utf8')) };
       this.state.settings = this.state.settings || {};
+      this.state.sessions = this.state.sessions || [];
     } catch { await this.save(); }
   }
 
@@ -249,6 +319,49 @@ export class JsonStore {
     this.state.settings[key] = value;
     await this.save();
     return value;
+  }
+
+  async createSession(s) {
+    this.state.sessions.unshift({ ...s, revokedAt: null });
+    // Bound the fallback file: keep the newest 500 session records.
+    this.state.sessions = this.state.sessions.slice(0, 500);
+    await this.save();
+    return s;
+  }
+
+  async getSession(id) {
+    return this.state.sessions.find((s) => s.id === id) || null;
+  }
+
+  async listSessions(userId) {
+    const now = Date.now();
+    return this.state.sessions.filter((s) => s.userId === userId
+      && !s.revokedAt && new Date(s.expiresAt).getTime() > now);
+  }
+
+  async touchSession(id, at) {
+    const s = await this.getSession(id);
+    if (s && !s.revokedAt) { s.lastSeenAt = at; await this.save(); }
+  }
+
+  async revokeSession(id, userId) {
+    const s = await this.getSession(id);
+    if (!s || s.userId !== userId || s.revokedAt) return false;
+    s.revokedAt = new Date().toISOString();
+    await this.save();
+    return true;
+  }
+
+  async revokeUserSessions(userId, exceptId = null) {
+    let count = 0;
+    for (const s of this.state.sessions) {
+      if (s.userId === userId && !s.revokedAt && s.id !== exceptId) {
+        s.revokedAt = new Date().toISOString();
+        count += 1;
+      }
+    }
+    if (count) await this.save();
+    return count;
   }
 
   async addActivity(entry) {
