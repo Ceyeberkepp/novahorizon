@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { mkdtemp } from 'node:fs/promises';
 import net from 'node:net';
+import { EventEmitter } from 'node:events';
+import { sendMail } from '../server/mailer.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -93,6 +95,26 @@ test('mail discovery proposes TLS settings only and password reuse is scoped', a
   }
   const oauth = await discoverMailSettings('test@outlook.com');
   assert.ok(oauth.candidates.every(entry => entry.authentication==='oauth-required'));
+});
+
+test('selected STARTTLS cannot downgrade to plaintext authentication', async () => {
+  const wire = [];
+  const socket = new EventEmitter();
+  socket.setEncoding = () => {};
+  socket.setTimeout = () => {};
+  socket.destroy = () => {};
+  socket.end = () => {};
+  socket.write = line => {
+    wire.push(line);
+    queueMicrotask(() => socket.emit('data', '250 AUTH PLAIN\r\n'));
+  };
+  await assert.rejects(sendMail({ configured:true, host:'example.com', port:587,
+    secure:false, starttls:true, user:'alice', pass:'never-send', from:'alice@example.com' },
+  { to:'bob@example.com', subject:'test' }, { connect: () => {
+    queueMicrotask(() => socket.emit('data', '220 synthetic\r\n'));
+    return socket;
+  }, timeoutMs:100 }), /required STARTTLS/);
+  assert.ok(wire.every(line => !line.startsWith('AUTH') && !line.startsWith('MAIL FROM')));
 });
 
 test('GUI SMTP settings: save unverified, test verifies, templates edit/preview/test/reset', async (t) => {
