@@ -12,9 +12,9 @@
 // native functionality added on top in their shells.
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Bell, ChevronDown, Eye, EyeOff, FileText, FolderOpen, HardDrive, Headphones,
-  Home, Mail, MonitorSmartphone, Network, Search, Server, Settings,
-  ShieldCheck, Users, LayoutGrid,
+  Bell, CalendarDays, ChevronDown, Eye, EyeOff, FileText, FolderOpen, HardDrive, Headphones,
+  Home, LogOut, Mail, MonitorSmartphone, Network, PanelLeft, Plug, Search, Server, Settings,
+  ShieldCheck, Trash2, UserRound, Users, LayoutGrid,
 } from 'lucide-react';
 import { NOVA_HORIZON_LOGO } from './logo';
 import './horizon.css';
@@ -35,6 +35,10 @@ interface Tile {
 interface HorizonHome {
   user: { id: string; email: string; displayName: string; role: string };
   workspaceName: string | null;
+  workspaces?: Array<any>;
+  activeWorkspaceId?: string | null;
+  preferences?: any;
+  disabledApps?: Array<{ kind: string; name: string }>;
   tagline: string;
   tiles: Tile[];
   needsAttention: Array<{ severity: string; title: string; detail: string }>;
@@ -64,7 +68,7 @@ function greeting(): string {
 export default function HorizonApp() {
   const [home, setHome] = useState<HorizonHome | null>(null);
   const [authState, setAuthState] = useState<'loading' | 'anonymous' | 'ready'>('loading');
-  const [tab, setTab] = useState<'apps' | 'activity' | 'health'>('apps');
+  const [tab, setTab] = useState<'apps' | 'activity' | 'health' | 'calendar' | 'integrations'>('apps');
   const [view, setView] = useState<'home' | 'settings'>('home');
   const [search, setSearch] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
@@ -89,6 +93,18 @@ export default function HorizonApp() {
   const [authConfig, setAuthConfig] = useState<any>(null);
   const [security, setSecurity] = useState<any>(null);
   const [enrollSecret, setEnrollSecret] = useState('');
+  const [enrollQr, setEnrollQr] = useState('');
+  const [openMenu, setOpenMenu] = useState<'workspace' | 'profile' | null>(null);
+  const [integrations, setIntegrations] = useState<any>(null);
+  const [calendar, setCalendar] = useState<any>(null);
+  const [calTitle, setCalTitle] = useState('');
+  const [calStart, setCalStart] = useState('');
+  const [calEnd, setCalEnd] = useState('');
+  const [calNotes, setCalNotes] = useState('');
+  const [newWorkspaceName, setNewWorkspaceName] = useState('');
+  const [newWorkspaceDesc, setNewWorkspaceDesc] = useState('');
+  const [editWorkspaceId, setEditWorkspaceId] = useState('');
+  const [profileName, setProfileName] = useState('');
   const [about, setAbout] = useState<Record<string, string> | null>(null);
   const [terms, setTerms] = useState<{ version: string; body: string } | null>(null);
   const [novagate, setNovagate] = useState<Record<string, any> | null>(null);
@@ -113,7 +129,10 @@ export default function HorizonApp() {
     const res = await fetch('/api/horizon/home');
     if (res.status === 401) { setAuthState('anonymous'); return; }
     if (!res.ok) { setNotice('Nova Horizon could not load your workspace.'); setAuthState('anonymous'); return; }
-    setHome(await res.json());
+    const data = await res.json();
+    setHome(data);
+    setProfileName(data.user?.displayName || '');
+    if (data.preferences?.landingTab) setTab(data.preferences.landingTab);
     setAuthState('ready');
   }, []);
 
@@ -140,6 +159,20 @@ export default function HorizonApp() {
       }).catch(() => undefined);
     }
   }, [tab, authState, novagate]);
+
+  useEffect(() => {
+    if (authState !== 'ready') return;
+    if (tab === 'integrations') {
+      fetch('/api/horizon/integrations').then(async (r) => {
+        if (r.ok) setIntegrations(await r.json());
+      }).catch(() => undefined);
+    }
+    if (tab === 'calendar') {
+      fetch('/api/horizon/calendar').then(async (r) => {
+        if (r.ok) setCalendar(await r.json());
+      }).catch(() => undefined);
+    }
+  }, [tab, authState, home?.activeWorkspaceId]);
 
   useEffect(() => {
     if (view === 'settings' && authState === 'ready') {
@@ -263,10 +296,11 @@ export default function HorizonApp() {
       } else if (action === 'totp-enroll') {
         const data = await authPost('/api/auth/totp/enroll', { password });
         setEnrollSecret(data.secret);
-        setNotice('Add this secret to your authenticator app, then confirm with a code.');
+        setEnrollQr(data.qrSvg || '');
+        setNotice('Scan the QR code with your authenticator app, then confirm with a code.');
       } else if (action === 'totp-confirm') {
         await authPost('/api/auth/totp/confirm', { code: totpCode });
-        setEnrollSecret('');
+        setEnrollSecret(''); setEnrollQr('');
         setNotice('Two-factor authentication is on.');
         const me = await fetch('/api/auth/me').then((r) => r.json()).catch(() => ({}));
         setSecurity(me.user || security);
@@ -371,6 +405,25 @@ export default function HorizonApp() {
         const data = await adminRequest(`/api/horizon/admin/mail/templates/${templateKey}/test`, 'POST', { to: mailTestTo || undefined });
         setNotice(data.message || 'Template test email sent.');
         await reloadAdminConfig();
+      } else if (action === 'create-workspace') {
+        await adminRequest('/api/horizon/admin/workspaces', 'POST',
+          { name: newWorkspaceName, description: newWorkspaceDesc });
+        setNewWorkspaceName(''); setNewWorkspaceDesc('');
+        setNotice('Workspace created. Choose its members and app access below.');
+        await reloadAdminConfig(); await loadHome();
+      } else if (action === 'update-workspace' && target) {
+        await adminRequest(`/api/horizon/admin/workspaces/${target.id}`, 'PUT', target.patch);
+        setNotice('Workspace saved. App access applies immediately.');
+        await reloadAdminConfig(); await loadHome();
+      } else if (action === 'delete-workspace' && target) {
+        await adminRequest(`/api/horizon/admin/workspaces/${target.id}`, 'DELETE', {});
+        setNotice(`Workspace ${target.name} deleted.`);
+        await reloadAdminConfig(); await loadHome();
+      } else if (action === 'test-integration' && target) {
+        const data = await adminRequest(`/api/horizon/admin/apps/${target}/test`, 'POST', {});
+        setNotice(`Connection test: ${data.integration.name} is ${data.integration.status}. ${data.integration.detail}`);
+        const res = await fetch('/api/horizon/integrations');
+        if (res.ok) setIntegrations(await res.json());
       } else if (action === 'toggle-disabled' && target) {
         await adminRequest(`/api/horizon/admin/users/${target.id}/disabled`, 'POST',
           { disabled: !target.disabled });
@@ -389,6 +442,68 @@ export default function HorizonApp() {
       body: JSON.stringify({ version: terms.version }),
     });
     if (res.ok) { setNotice('Terms accepted.'); await loadHome(); }
+  };
+
+  const preferences = home?.preferences || {};
+  const sidebarCollapsed = Boolean(preferences.sidebarCollapsed);
+  const savePreferences = async (patch: any) => {
+    const res = await fetch('/api/horizon/preferences', {
+      method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      setHome((prev: any) => (prev ? { ...prev, preferences: data.preferences } : prev));
+    }
+  };
+  const switchWorkspace = async (workspaceId: string) => {
+    setOpenMenu(null);
+    const res = await fetch('/api/horizon/workspaces/active', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ workspaceId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { setNotice(data.error || 'Could not switch workspace.'); return; }
+    setIntegrations(null); setCalendar(null);
+    await loadHome();
+    setView('home'); setTab('apps');
+  };
+  const signOut = async () => {
+    await fetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
+    setHome(null); setAuthState('anonymous'); setOpenMenu(null);
+  };
+  const saveProfile = async () => {
+    try {
+      const data = await adminRequest('/api/auth/profile', 'PUT', { displayName: profileName });
+      setHome((prev: any) => (prev ? { ...prev, user: { ...prev.user, ...data.user } } : prev));
+      setNotice('Profile saved.');
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Profile could not be saved.');
+    }
+  };
+  const createEvent = async () => {
+    try {
+      await adminRequest('/api/horizon/calendar/events', 'POST', {
+        title: calTitle, start: calStart ? new Date(calStart).toISOString() : '',
+        end: calEnd ? new Date(calEnd).toISOString() : undefined, notes: calNotes,
+      });
+      setCalTitle(''); setCalStart(''); setCalEnd(''); setCalNotes('');
+      const res = await fetch('/api/horizon/calendar');
+      if (res.ok) setCalendar(await res.json());
+      setNotice('Event added to this workspace calendar.');
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Event could not be added.');
+    }
+  };
+  const deleteEvent = async (id: string) => {
+    const res = await fetch(`/api/horizon/calendar/events/${id}`, { method: 'DELETE' });
+    if (res.ok) {
+      const next = await fetch('/api/horizon/calendar');
+      if (next.ok) setCalendar(await next.json());
+    } else {
+      const data = await res.json().catch(() => ({}));
+      setNotice(data.error || 'Event could not be deleted.');
+    }
   };
 
   const visibleTiles = useMemo(() => {
@@ -489,30 +604,49 @@ export default function HorizonApp() {
   const firstName = home.user.displayName.split(' ')[0] || home.user.displayName;
   const initial = (home.user.displayName || home.user.email).charAt(0).toUpperCase();
 
+  const editWorkspace = (adminConfig?.workspaces || [])
+    .find((w: any) => w.id === editWorkspaceId)
+    || (adminConfig?.workspaces || []).find((w: any) => w.id === home.activeWorkspaceId)
+    || (adminConfig?.workspaces || [])[0];
   return (
-    <div className="hz-shell">
-      <aside className="hz-sidebar">
+    <div className={`hz-shell${preferences.density === 'compact' ? ' hz-compact' : ''}${preferences.reduceMotion ? ' hz-reduce-motion' : ''}`}
+      data-theme={preferences.theme || 'system'}>
+      <aside className={`hz-sidebar${sidebarCollapsed ? ' hz-sidebar-collapsed' : ''}`}>
         <div className="hz-brand">
           <img src={NOVA_HORIZON_LOGO} alt="" className="hz-logo" />
-          <span className="hz-wordmark">Nova <span className="hz-wordmark-accent">Horizon</span></span>
+          <span className="hz-wordmark hz-nav-label">Nova <span className="hz-wordmark-accent">Horizon</span></span>
+          <button type="button" className="hz-collapse" title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            aria-expanded={!sidebarCollapsed}
+            onClick={() => void savePreferences({ sidebarCollapsed: !sidebarCollapsed })}>
+            <PanelLeft size={18} />
+          </button>
         </div>
         <nav className="hz-nav" aria-label="Nova apps">
-          <button className={view === 'home' ? 'hz-nav-item hz-nav-active' : 'hz-nav-item'}
-            onClick={() => setView('home')}>
-            <Home size={19} /> Home
+          <button className={view === 'home' && tab === 'apps' ? 'hz-nav-item hz-nav-active' : 'hz-nav-item'}
+            title="Home" onClick={() => { setView('home'); setTab('apps'); }}>
+            <Home size={19} /> <span className="hz-nav-label">Home</span>
+          </button>
+          <button className={view === 'home' && tab === 'calendar' ? 'hz-nav-item hz-nav-active' : 'hz-nav-item'}
+            title="Calendar" onClick={() => { setView('home'); setTab('calendar'); }}>
+            <CalendarDays size={19} /> <span className="hz-nav-label">Calendar</span>
+          </button>
+          <button className={view === 'home' && tab === 'integrations' ? 'hz-nav-item hz-nav-active' : 'hz-nav-item'}
+            title="Integrations" onClick={() => { setView('home'); setTab('integrations'); }}>
+            <Plug size={19} /> <span className="hz-nav-label">Integrations</span>
           </button>
           {home.tiles.map((tile) => {
             const Icon = TILE_ICONS[tile.kind] || LayoutGrid;
             return (
-              <button key={tile.kind} className="hz-nav-item" onClick={() => void launch(tile)}>
-                <Icon size={19} /> {tile.name}
+              <button key={tile.kind} className="hz-nav-item" title={tile.name} onClick={() => void launch(tile)}>
+                <Icon size={19} /> <span className="hz-nav-label">{tile.name}</span>
               </button>
             );
           })}
         </nav>
         <button className={view === 'settings' ? 'hz-nav-item hz-settings hz-nav-active' : 'hz-nav-item hz-settings'}
-          onClick={() => setView('settings')}>
-          <Settings size={19} /> Settings
+          title="Settings" onClick={() => setView('settings')}>
+          <Settings size={19} /> <span className="hz-nav-label">Settings</span>
         </button>
       </aside>
 
@@ -524,16 +658,72 @@ export default function HorizonApp() {
               placeholder="Search" aria-label="Search apps" />
           </label>
           <div className="hz-toolbar-right">
-            <span className="hz-workspace">
-              <span className="hz-workspace-dot" aria-hidden="true" />
-              {home.workspaceName ? `${home.workspaceName} Workspace` : 'My Workspace'}
-              <ChevronDown size={15} />
+            <span className="hz-menu-wrap">
+              <button type="button" className="hz-workspace" aria-haspopup="menu"
+                aria-expanded={openMenu === 'workspace'}
+                onClick={() => setOpenMenu(openMenu === 'workspace' ? null : 'workspace')}>
+                <span className="hz-workspace-dot" aria-hidden="true" />
+                <span className="hz-workspace-name">{home.workspaceName || 'My Workspace'}</span>
+                <ChevronDown size={15} />
+              </button>
+              {openMenu === 'workspace' && (
+                <span className="hz-menu" role="menu">
+                  {(home.workspaces || []).map((w: any) => (
+                    <button key={w.id} type="button" role="menuitem" className="hz-menu-item"
+                      onClick={() => void switchWorkspace(w.id)}>
+                      {w.id === home.activeWorkspaceId ? '✓ ' : ''}{w.name}
+                      <span className="hz-muted"> · {w.memberCount} member(s)</span>
+                    </button>
+                  ))}
+                  {home.user.role === 'admin' && (
+                    <button type="button" role="menuitem" className="hz-menu-item"
+                      onClick={() => { setOpenMenu(null); setView('settings'); }}>
+                      + Create / manage workspaces
+                    </button>
+                  )}
+                </span>
+              )}
             </span>
-            <span className="hz-icon-button" aria-label={`${home.needsAttention.length} items need attention`}>
+            <button type="button" className="hz-icon-button" title="Calendar" aria-label="Open calendar"
+              onClick={() => { setView('home'); setTab('calendar'); setOpenMenu(null); }}>
+              <CalendarDays size={18} />
+            </button>
+            <button type="button" className="hz-icon-button"
+              title="Needs attention" aria-label={`${home.needsAttention.length} items need attention`}
+              onClick={() => { setView('home'); setTab('apps'); setOpenMenu(null);
+                setNotice(home.needsAttention.length
+                  ? `${home.needsAttention.length} item(s) need attention — see the Needs attention panel.`
+                  : 'Nothing needs attention right now.'); }}>
               <Bell size={18} />
               {home.needsAttention.length > 0 && <span className="hz-badge" aria-hidden="true" />}
+            </button>
+            <span className="hz-menu-wrap">
+              <button type="button" className="hz-avatar" aria-haspopup="menu"
+                aria-expanded={openMenu === 'profile'} aria-label={`Profile: ${home.user.displayName}`}
+                onClick={() => setOpenMenu(openMenu === 'profile' ? null : 'profile')}>
+                {initial}
+              </button>
+              {openMenu === 'profile' && (
+                <span className="hz-menu hz-menu-right" role="menu">
+                  <span className="hz-menu-head">
+                    <strong>{home.user.displayName}</strong>
+                    <span className="hz-muted">{home.user.email} · {home.user.role}</span>
+                  </span>
+                  <button type="button" role="menuitem" className="hz-menu-item"
+                    onClick={() => { setOpenMenu(null); setView('settings'); }}>
+                    <UserRound size={16} /> Profile &amp; preferences
+                  </button>
+                  <button type="button" role="menuitem" className="hz-menu-item"
+                    onClick={() => { setOpenMenu(null); setView('settings'); }}>
+                    <Settings size={16} /> Settings
+                  </button>
+                  <button type="button" role="menuitem" className="hz-menu-item"
+                    onClick={() => void signOut()}>
+                    <LogOut size={16} /> Sign out
+                  </button>
+                </span>
+              )}
             </span>
-            <span className="hz-avatar" aria-label={home.user.displayName}>{initial}</span>
           </div>
         </header>
 
@@ -838,6 +1028,161 @@ export default function HorizonApp() {
               </>
             )}
             <div className="hz-panel">
+              <h2><UserRound size={17} /> Profile &amp; preferences</h2>
+              <label className="hz-field"><span>Your name</span>
+                <input value={profileName} autoComplete="name"
+                  onChange={(e) => setProfileName(e.target.value)} /></label>
+              <p className="hz-muted">{home.user.email} · {home.user.role}
+                {home.workspaceName ? ` · ${home.workspaceName}` : ''}</p>
+              <div className="hz-security-actions">
+                <button className="hz-primary hz-primary-inline" onClick={() => void saveProfile()}>
+                  Save profile
+                </button>
+              </div>
+              <label className="hz-field"><span>Appearance</span>
+                <select value={preferences.theme || 'system'}
+                  onChange={(e) => void savePreferences({ theme: e.target.value })}>
+                  <option value="system">System (light/dark automatically)</option>
+                  <option value="light">Light</option>
+                  <option value="dark">Dark</option>
+                </select></label>
+              <label className="hz-field"><span>Density</span>
+                <select value={preferences.density || 'comfortable'}
+                  onChange={(e) => void savePreferences({ density: e.target.value })}>
+                  <option value="comfortable">Comfortable</option>
+                  <option value="compact">Compact</option>
+                </select></label>
+              <label className="hz-field"><span>Open on sign-in</span>
+                <select value={preferences.landingTab || 'apps'}
+                  onChange={(e) => void savePreferences({ landingTab: e.target.value })}>
+                  <option value="apps">Apps</option>
+                  <option value="activity">Activity</option>
+                  <option value="health">Health</option>
+                  <option value="calendar">Calendar</option>
+                  <option value="integrations">Integrations</option>
+                </select></label>
+              <label className="hz-field"><span>Timezone (e.g. America/New_York, blank = device)</span>
+                <input defaultValue={preferences.timezone || ''} autoComplete="off"
+                  onBlur={(e) => void savePreferences({ timezone: e.target.value })} /></label>
+              <label className="hz-check">
+                <input type="checkbox" checked={sidebarCollapsed}
+                  onChange={(e) => void savePreferences({ sidebarCollapsed: e.target.checked })} />
+                Collapse sidebar
+              </label>
+              <label className="hz-check">
+                <input type="checkbox" checked={Boolean(preferences.reduceMotion)}
+                  onChange={(e) => void savePreferences({ reduceMotion: e.target.checked })} />
+                Reduce motion
+              </label>
+            </div>
+            {adminConfig && (
+              <div className="hz-panel">
+                <h2><Users size={17} /> Workspaces &amp; app access</h2>
+                <p className="hz-muted">
+                  Create workspaces, choose who belongs, and turn each Nova
+                  app on or off for the whole workspace or for one person.
+                  A per-person setting wins over the workspace setting, and
+                  turned-off apps disappear from that person's launcher and
+                  cannot be launched.
+                </p>
+                <label className="hz-field"><span>New workspace name</span>
+                  <input value={newWorkspaceName} placeholder="e.g. Client — Acme"
+                    onChange={(e) => setNewWorkspaceName(e.target.value)} /></label>
+                <label className="hz-field"><span>Description (optional)</span>
+                  <input value={newWorkspaceDesc}
+                    onChange={(e) => setNewWorkspaceDesc(e.target.value)} /></label>
+                <div className="hz-security-actions">
+                  <button className="hz-primary hz-primary-inline"
+                    onClick={() => void adminAction('create-workspace')}>
+                    Create workspace
+                  </button>
+                </div>
+                <label className="hz-field"><span>Edit workspace</span>
+                  <select value={editWorkspace?.id || ''}
+                    onChange={(e) => setEditWorkspaceId(e.target.value)}>
+                    {(adminConfig.workspaces || []).map((w: any) => (
+                      <option key={w.id} value={w.id}>{w.name} ({w.memberCount} member(s))</option>
+                    ))}
+                  </select></label>
+                {editWorkspace && (
+                  <>
+                    <label className="hz-field"><span>Workspace name</span>
+                      <input defaultValue={editWorkspace.name} key={`name-${editWorkspace.id}`}
+                        onBlur={(e) => {
+                          if (e.target.value.trim() && e.target.value !== editWorkspace.name) {
+                            void adminAction('update-workspace',
+                              { id: editWorkspace.id, patch: { name: e.target.value } });
+                          }
+                        }} /></label>
+                    <h3>Members</h3>
+                    {(adminConfig.users || []).map((person: any) => (
+                      <label className="hz-check" key={person.id}>
+                        <input type="checkbox"
+                          checked={editWorkspace.memberIds.includes(person.id)}
+                          disabled={person.id === home.user.id}
+                          onChange={(e) => {
+                            const memberIds = e.target.checked
+                              ? [...editWorkspace.memberIds, person.id]
+                              : editWorkspace.memberIds.filter((id: string) => id !== person.id);
+                            void adminAction('update-workspace',
+                              { id: editWorkspace.id, patch: { memberIds } });
+                          }} />
+                        {person.displayName} · {person.email} ({person.role})
+                      </label>
+                    ))}
+                    <h3>Apps in this workspace</h3>
+                    {(adminConfig.apps || []).map((app: any) => (
+                      <label className="hz-check" key={app.kind}>
+                        <input type="checkbox"
+                          checked={editWorkspace.appAccess?.[app.kind] !== false}
+                          onChange={(e) => void adminAction('update-workspace', {
+                            id: editWorkspace.id,
+                            patch: { appAccess: { ...editWorkspace.appAccess, [app.kind]: e.target.checked } },
+                          })} />
+                        {app.name}
+                      </label>
+                    ))}
+                    <h3>Per-person app access (overrides workspace)</h3>
+                    {(adminConfig.users || []).map((person: any) => (
+                      <div key={person.id} className="hz-access-row">
+                        <strong>{person.displayName}</strong>
+                        {(adminConfig.apps || []).map((app: any) => {
+                          const override = editWorkspace.userAppAccess?.[person.id]?.[app.kind];
+                          return (
+                            <label key={app.kind} className="hz-access-cell">
+                              <span>{app.name}</span>
+                              <select value={override === undefined ? 'workspace' : override ? 'on' : 'off'}
+                                onChange={(e) => {
+                                  const userAppAccess = { ...(editWorkspace.userAppAccess || {}) };
+                                  const mine = { ...(userAppAccess[person.id] || {}) };
+                                  if (e.target.value === 'workspace') delete mine[app.kind];
+                                  else mine[app.kind] = e.target.value === 'on';
+                                  userAppAccess[person.id] = mine;
+                                  void adminAction('update-workspace',
+                                    { id: editWorkspace.id, patch: { userAppAccess } });
+                                }}>
+                                <option value="workspace">Workspace</option>
+                                <option value="on">On</option>
+                                <option value="off">Off</option>
+                              </select>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    ))}
+                    {(adminConfig.workspaces || []).length > 1 && (
+                      <div className="hz-security-actions">
+                        <button className="hz-link"
+                          onClick={() => void adminAction('delete-workspace', editWorkspace)}>
+                          <Trash2 size={15} /> Delete this workspace
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+            <div className="hz-panel">
               <h2><ShieldCheck size={17} /> Account security</h2>
               {security ? (
                 <>
@@ -875,7 +1220,17 @@ export default function HorizonApp() {
                     </label>
                   )}
                   {enrollSecret && (
-                    <p className="hz-muted">Authenticator secret: <strong>{enrollSecret}</strong></p>
+                    <div className="hz-qr">
+                      {enrollQr && (
+                        <img alt="Two-factor QR code — scan with your authenticator app"
+                          src={`data:image/svg+xml;utf8,${encodeURIComponent(enrollQr)}`} />
+                      )}
+                      <p className="hz-muted">
+                        Scan the QR code with your authenticator app, then enter
+                        the 6-digit code below. Manual backup secret:{' '}
+                        <strong>{enrollSecret}</strong>
+                      </p>
+                    </div>
                   )}
                   <div className="hz-security-actions">
                     <button className="hz-primary hz-primary-inline"
@@ -967,11 +1322,12 @@ export default function HorizonApp() {
             <p className="hz-tagline">{home.tagline}</p>
 
             <div className="hz-tabs" role="tablist" aria-label="Horizon sections">
-              {(['apps', 'activity', 'health'] as const).map((t) => (
+              {(['apps', 'activity', 'health', 'calendar', 'integrations'] as const).map((t) => (
                 <button key={t} role="tab" aria-selected={tab === t}
                   className={tab === t ? 'hz-tab hz-tab-active' : 'hz-tab'}
                   onClick={() => setTab(t)}>
-                  {t === 'apps' ? 'Apps' : t === 'activity' ? 'Activity' : 'Health'}
+                  {t === 'apps' ? 'Apps' : t === 'activity' ? 'Activity'
+                    : t === 'health' ? 'Health' : t === 'calendar' ? 'Calendar' : 'Integrations'}
                 </button>
               ))}
             </div>
@@ -1066,6 +1422,123 @@ export default function HorizonApp() {
                       <span className="hz-muted">{event.resource || ''} {event.created_at ? `· ${new Date(event.created_at).toLocaleString()}` : ''}</span>
                     </div>
                   ))}
+              </section>
+            )}
+
+            {tab === 'calendar' && (
+              <section className="hz-panel hz-wide" aria-label="Calendar">
+                <h2><CalendarDays size={18} /> Calendar — {home.workspaceName || 'My Workspace'}</h2>
+                <p className="hz-muted">
+                  Events belong to the active workspace; switch workspaces at
+                  the top to see another calendar.
+                </p>
+                {!calendar
+                  ? <p className="hz-muted">Loading calendar…</p>
+                  : calendar.events.length === 0
+                    ? <p className="hz-muted">{calendar.note}</p>
+                    : calendar.events.map((event: any) => (
+                      <div key={event.id} className="hz-health-row">
+                        <span>
+                          <strong>{event.title}</strong>
+                          <span className="hz-muted">
+                            {' · '}{new Date(event.start).toLocaleString(
+                              undefined, preferences.timezone ? { timeZone: preferences.timezone } : undefined)}
+                            {' – '}{new Date(event.end).toLocaleTimeString(
+                              undefined, preferences.timezone ? { timeZone: preferences.timezone } : undefined)}
+                            {event.createdByName ? ` · ${event.createdByName}` : ''}
+                            {event.notes ? ` · ${event.notes}` : ''}
+                          </span>
+                        </span>
+                        {(home.user.role === 'admin' || event.createdBy === home.user.id) && (
+                          <button className="hz-link" onClick={() => void deleteEvent(event.id)}>
+                            Delete
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                <h3>Add event</h3>
+                <label className="hz-field"><span>Title</span>
+                  <input value={calTitle} onChange={(e) => setCalTitle(e.target.value)} /></label>
+                <label className="hz-field"><span>Starts</span>
+                  <input type="datetime-local" value={calStart}
+                    onChange={(e) => setCalStart(e.target.value)} /></label>
+                <label className="hz-field"><span>Ends (optional, default 1 hour)</span>
+                  <input type="datetime-local" value={calEnd}
+                    onChange={(e) => setCalEnd(e.target.value)} /></label>
+                <label className="hz-field"><span>Notes (optional)</span>
+                  <input value={calNotes} onChange={(e) => setCalNotes(e.target.value)} /></label>
+                <div className="hz-security-actions">
+                  <button className="hz-primary hz-primary-inline" onClick={() => void createEvent()}>
+                    Add event
+                  </button>
+                </div>
+              </section>
+            )}
+
+            {tab === 'integrations' && (
+              <section aria-label="Integrations">
+                {!integrations
+                  ? <div className="hz-panel hz-wide"><p className="hz-muted">Loading integrations…</p></div>
+                  : (
+                    <>
+                      <div className="hz-integration-grid">
+                        {integrations.integrations.map((item: any) => {
+                          const Icon = TILE_ICONS[item.kind] || LayoutGrid;
+                          return (
+                            <div key={item.kind} className="hz-panel hz-integration">
+                              <h2><span className={`hz-tile-icon hz-tile-icon-${item.kind}`}><Icon size={20} /></span>
+                                {item.name}</h2>
+                              <p className="hz-muted">
+                                <span className={`hz-status-dot hz-status-${item.status}`} aria-hidden="true" />
+                                {' '}{item.status} · {item.detail}
+                              </p>
+                              <p className="hz-muted">
+                                {item.enabled ? 'Enabled' : 'Turned off'} in {integrations.workspaceName || 'this workspace'}
+                                {item.ssoConfigured ? ' · SSO launch' : ' · direct launch'}
+                                {typeof item.latencyMs === 'number' ? ` · ${item.latencyMs} ms` : ''}
+                                {item.appVersion ? ` · v${item.appVersion}` : ''}
+                                {item.history?.checks >= 2 && typeof item.history.uptimePct === 'number'
+                                  ? ` · ${item.history.uptimePct}% up (${item.history.checks} checks)` : ''}
+                              </p>
+                              <p className="hz-muted">{item.nextStep}</p>
+                              <div className="hz-security-actions">
+                                {item.enabled && item.launchable && (
+                                  <button className="hz-primary hz-primary-inline"
+                                    onClick={() => void launch(item)}>Open</button>
+                                )}
+                                {home.user.role === 'admin' && (
+                                  <button className="hz-link"
+                                    onClick={() => void adminAction('test-integration', item.kind)}>
+                                    Test connection
+                                  </button>
+                                )}
+                                {home.user.role === 'admin' && (
+                                  <button className="hz-link" onClick={() => setView('settings')}>
+                                    Configure
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                      <div className="hz-panel hz-wide" style={{ marginTop: 22 }}>
+                        <h2>Platform</h2>
+                        {integrations.platform.map((item: any) => (
+                          <div key={item.kind} className="hz-health-row">
+                            <span>{item.name}</span>
+                            <span className="hz-muted">{item.status} · {item.detail}</span>
+                          </div>
+                        ))}
+                        <p className="hz-muted">
+                          Eye of Horus protects the suite; HorusSupport is
+                          ticketing. Configure addresses, SSO launch paths,
+                          status paths, mail, workspaces, and per-person app
+                          access in Settings.
+                        </p>
+                      </div>
+                    </>
+                  )}
               </section>
             )}
 
