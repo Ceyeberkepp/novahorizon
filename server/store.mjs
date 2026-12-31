@@ -378,7 +378,7 @@ export class JsonStore {
 export async function createStore(env = process.env) {
   if (env.DATABASE_URL) {
     const { default: pg } = await import('pg');
-    const pool = new pg.Pool({ connectionString: env.DATABASE_URL });
+    const pool = new pg.Pool({ connectionString: env.DATABASE_URL, connectionTimeoutMillis: 5000, query_timeout: 10000 });
     const store = new PgStore(pool);
     await store.init();
     return store;

@@ -42,3 +42,27 @@ test('app cards cannot be stretched by the Needs attention panel', () => {
   assert.match(css, /\.hz-tile\s*\{[^}]*height:\s*144px/);
   assert.match(css, /\.hz-attention-list\s*\{[^}]*overflow-y:\s*auto/);
 });
+
+test('installer stages, always npm ci in source mode, verifies DB, rolls back', () => {
+  const install = read('install.sh');
+  // The v0.10.0 upgrade bug: source mode skipped npm ci when an old
+  // node_modules/pg existed, so the new uqr dependency never installed.
+  assert.doesNotMatch(install, /! -d "\$APP_DIR\/node_modules\/pg"/);
+  assert.match(install, /Source mode: npm ci ALWAYS/);
+  assert.match(install, /npm_ci_in "\$STAGED"/);
+  // Staged import verification before the live install is touched.
+  assert.match(install, /await import\('uqr'\); await import\('pg'\)/);
+  assert.match(install, /existing install untouched/);
+  // Existing database must answer a timed SELECT 1 before any swap.
+  assert.match(install, /connectionTimeoutMillis: 5000/);
+  assert.match(install, /SELECT 1/);
+  assert.match(install, /database verify timed out/);
+  // Previous code snapshot + health-gated rollback, data never deleted.
+  assert.match(install, /\.rollback-prev/);
+  assert.match(install, /rollback\(\) \{/);
+  assert.match(install, /health_check 60/);
+  assert.match(install, /Data in \$APP_DIR\/data was not deleted/);
+  // Failure prints the service log tail; occupied port moves and records.
+  assert.match(install, /tail -n 50 "\$SERVICE_LOG"/);
+  assert.match(install, /FREE_PORT=/);
+});

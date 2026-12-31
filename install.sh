@@ -7,26 +7,67 @@
 # bundle from GitHub Releases when published (no build on this machine),
 # otherwise the version-checked source archive from GitHub carrying the
 # committed prebuilt frontend in release-dist/ (still no frontend build
-# on this machine; only production dependencies are installed),
-# Node.js 22 if missing, PostgreSQL
+# on this machine; production dependencies are always installed fresh
+# with npm ci in a staging directory, never reused from a previous
+# version), Node.js 22 if missing, PostgreSQL
 # if the package manager offers it, a self-signed HTTPS certificate,
 # generated secrets, and a service. Then open the printed https:// URL
 # and create the first administrator in the web GUI. No install token,
 # no seeded-admin prompt, no Docker, no preinstalled Node.js.
 # Fits a small container: prebuilt bundle, Node capped at 512 MB heap,
 # PostgreSQL tuned small (64 MB shared buffers, 20 connections).
+#
+# Upgrades are staged and verified before the running install is
+# touched: dependencies are installed and imported in staging, an
+# existing PostgreSQL database must answer a timed SELECT 1, and the
+# previous code is snapshotted to .rollback-prev/. Data, certificates
+# and secrets are never deleted. If the new version does not answer
+# its health check, the previous version is restored and restarted,
+# and the tail of the service log is printed.
 set -eu
 
-VERSION="0.10.0"
+VERSION="0.10.1"
 REPO="Ceyeberkepp/novahorizon"
 APP_DIR="${HORIZON_HOME:-/opt/nova-horizon}"
 WANTED_PORT="${PORT:-3000}"
 NODE_VERSION="22.14.0"
 BUNDLE="nova-horizon-${VERSION}.tar.gz"
 BASE_URL="${HORIZON_DOWNLOAD_BASE:-https://github.com/${REPO}/releases/download/v${VERSION}}"
+INSTALL_LOG="$APP_DIR/data/install.log"
+SERVICE_LOG="$APP_DIR/data/horizon.log"
+BACKUP_DIR="$APP_DIR/.rollback-prev"
+HAD_PREVIOUS=0
+STARTED=""
+PG_OK=0
+DB_URL=""
+PORT="$WANTED_PORT"
+RUN_USER=$(id -un)
+NODE_BIN=""
 
-log() { printf '%s\n' "$*"; }
-die() { printf 'Nova Horizon install failed: %s\n' "$*" >&2; exit 1; }
+log() {
+  printf '%s\n' "$*"
+  if [ -d "$APP_DIR/data" ]; then
+    printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || echo now)" "$*" >> "$INSTALL_LOG" 2>/dev/null || true
+  fi
+}
+print_log_tail() {
+  if [ -f "$SERVICE_LOG" ]; then
+    printf '%s\n' "--- last lines of $SERVICE_LOG ---" >&2
+    tail -n 50 "$SERVICE_LOG" >&2 || true
+    printf '%s\n' "--- end of $SERVICE_LOG (full installer log: $INSTALL_LOG) ---" >&2
+  fi
+  if command -v journalctl >/dev/null 2>&1; then
+    printf '%s\n' "systemd log: journalctl -u nova-horizon -n 50" >&2
+  fi
+}
+die() {
+  printf 'Nova Horizon install failed: %s\n' "$*" >&2
+  if [ -d "$APP_DIR/data" ]; then
+    printf '%s FAILED: %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z' 2>/dev/null || echo now)" "$*" >> "$INSTALL_LOG" 2>/dev/null || true
+  fi
+  print_log_tail
+  exit 1
+}
 
 if [ "${1:-}" = "--remove" ] || [ "${1:-}" = "--remove-data" ]; then
   if command -v systemctl >/dev/null 2>&1; then
@@ -72,13 +113,18 @@ if [ -r /proc/meminfo ]; then
 fi
 
 mkdir -p "$APP_DIR/data" "$APP_DIR/certs" "$APP_DIR/runtime"
+touch "$INSTALL_LOG" "$SERVICE_LOG" 2>/dev/null || true
+log "Nova Horizon ${VERSION} installer starting (app dir: $APP_DIR)."
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT INT TERM
 
-NODE_BIN=""
 if command -v node >/dev/null 2>&1; then
   MAJOR=$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)
   [ "$MAJOR" -ge 20 ] 2>/dev/null && NODE_BIN=$(command -v node)
+fi
+if [ -z "$NODE_BIN" ] && [ -x "$APP_DIR/runtime/node/bin/node" ]; then
+  MAJOR=$("$APP_DIR/runtime/node/bin/node" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)
+  [ "$MAJOR" -ge 20 ] 2>/dev/null && NODE_BIN="$APP_DIR/runtime/node/bin/node"
 fi
 if [ -z "$NODE_BIN" ]; then
   case "$(uname -m)" in
@@ -99,83 +145,112 @@ if [ -z "$NODE_BIN" ]; then
 fi
 log "Node: $($NODE_BIN --version)"
 
+# --- Download (bundle first, version-checked source archive fallback) ---
 SOURCE_MODE=0
 if [ -n "${HORIZON_BUNDLE_FILE:-}" ]; then
   cp "$HORIZON_BUNDLE_FILE" "$TMP/$BUNDLE"
   [ -f "${HORIZON_BUNDLE_FILE}.sha256" ] && cp "${HORIZON_BUNDLE_FILE}.sha256" "$TMP/$BUNDLE.sha256" || true
 else
   log "Downloading Nova Horizon ${VERSION}..."
-  if curl -fsSL "${BASE_URL}/${BUNDLE}" -o "$TMP/$BUNDLE" \
-      && curl -fsSL "${BASE_URL}/${BUNDLE}.sha256" -o "$TMP/$BUNDLE.sha256"; then
+  if curl -fsSL --connect-timeout 15 --max-time 300 "${BASE_URL}/${BUNDLE}" -o "$TMP/$BUNDLE" \
+      && curl -fsSL --connect-timeout 15 --max-time 60 "${BASE_URL}/${BUNDLE}.sha256" -o "$TMP/$BUNDLE.sha256"; then
     log "Release bundle downloaded."
   else
-    # No published release bundle for this version yet: fall back to the
+    # No published release bundle for this version: fall back to the
     # GitHub source archive, which carries the committed prebuilt
     # frontend (release-dist/). The archive version must match this
     # installer exactly or nothing is installed.
     SOURCE_MODE=1
     SOURCE_REF="${HORIZON_SOURCE_REF:-main}"
     log "No release bundle for ${VERSION}; downloading the version-checked source archive (${SOURCE_REF})..."
-    curl -fsSL "${HORIZON_SOURCE_URL:-https://codeload.github.com/${REPO}/tar.gz/${SOURCE_REF}}" -o "$TMP/$BUNDLE" \
-      || die "source archive download failed for ${REPO}@${SOURCE_REF}"
+    curl -fsSL --connect-timeout 15 --max-time 300 "${HORIZON_SOURCE_URL:-https://codeload.github.com/${REPO}/tar.gz/${SOURCE_REF}}" -o "$TMP/$BUNDLE" \
+      || die "source archive download failed for ${REPO}@${SOURCE_REF}; existing install untouched"
     rm -f "$TMP/$BUNDLE.sha256"
   fi
 fi
 if [ -f "$TMP/$BUNDLE.sha256" ]; then
   EXPECTED=$(awk '{print $1}' "$TMP/$BUNDLE.sha256")
   ACTUAL=$(openssl dgst -sha256 "$TMP/$BUNDLE" | awk '{print $NF}')
-  [ "$EXPECTED" = "$ACTUAL" ] || die "bundle checksum mismatch; nothing installed"
+  [ "$EXPECTED" = "$ACTUAL" ] || die "bundle checksum mismatch; nothing installed, existing install untouched"
   log "Bundle checksum verified."
 fi
 
-if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nova-horizon 2>/dev/null; then
-  systemctl stop nova-horizon || true
-fi
-[ -f "$APP_DIR/horizon.pid" ] && kill "$(cat "$APP_DIR/horizon.pid")" 2>/dev/null || true
-
+# --- Stage and verify before touching the running install ---
 mkdir -p "$TMP/extract"
-tar -xzf "$TMP/$BUNDLE" -C "$TMP/extract"
+tar -xzf "$TMP/$BUNDLE" -C "$TMP/extract" || die "downloaded archive could not be extracted; existing install untouched"
 SRC="$TMP/extract"
 [ -f "$SRC/package.json" ] || SRC=$(find "$TMP/extract" -maxdepth 2 -name package.json -exec dirname {} \; | head -1)
-[ -n "$SRC" ] && [ -f "$SRC/server/server.mjs" ] || die "bundle does not contain the Nova Horizon server"
+[ -n "$SRC" ] && [ -f "$SRC/server/server.mjs" ] || die "bundle does not contain the Nova Horizon server; existing install untouched"
+FOUND_VERSION=$("$NODE_BIN" -p "require(process.argv[1]).version" "$SRC/package.json" 2>/dev/null || echo "")
+[ "$FOUND_VERSION" = "$VERSION" ] \
+  || die "downloaded archive is Nova Horizon ${FOUND_VERSION:-unknown}, this installer is ${VERSION}; nothing installed, existing install untouched"
 if [ "$SOURCE_MODE" = "1" ]; then
-  FOUND_VERSION=$("$NODE_BIN" -p "require(process.argv[1]).version" "$SRC/package.json" 2>/dev/null || echo "")
-  [ "$FOUND_VERSION" = "$VERSION" ] \
-    || die "source archive is Nova Horizon ${FOUND_VERSION:-unknown}, this installer is ${VERSION}; nothing installed"
   [ -f "$SRC/release-dist/index.html" ] \
-    || die "source archive has no committed prebuilt frontend (release-dist/); nothing installed"
+    || die "source archive has no committed prebuilt frontend (release-dist/); nothing installed, existing install untouched"
   log "Source archive version ${FOUND_VERSION} verified; using its prebuilt frontend."
 fi
-for d in dist server node_modules public; do
-  [ -d "$SRC/$d" ] && { rm -rf "$APP_DIR/$d"; cp -R "$SRC/$d" "$APP_DIR/$d"; }
+
+STAGED="$TMP/staged"
+mkdir -p "$STAGED"
+cp -R "$SRC/server" "$STAGED/server"
+[ -d "$SRC/public" ] && cp -R "$SRC/public" "$STAGED/public"
+for f in package.json package-lock.json LICENSE README.md install.sh bootstrap.sh; do
+  [ -f "$SRC/$f" ] && cp "$SRC/$f" "$STAGED/$f"
 done
 if [ "$SOURCE_MODE" = "1" ]; then
-  rm -rf "$APP_DIR/dist"
-  cp -R "$SRC/release-dist" "$APP_DIR/dist"
+  cp -R "$SRC/release-dist" "$STAGED/dist"
   # Icons/manifest ship in public/ in the source archive; the server
   # serves them from dist/.
-  [ -d "$SRC/public" ] && cp -R "$SRC/public/." "$APP_DIR/dist/"
+  [ -d "$SRC/public" ] && cp -R "$SRC/public/." "$STAGED/dist/"
+elif [ -d "$SRC/dist" ]; then
+  cp -R "$SRC/dist" "$STAGED/dist"
+  [ -d "$SRC/public" ] && cp -R "$SRC/public/." "$STAGED/dist/" 2>/dev/null || true
+else
+  die "bundle has no frontend (dist/); nothing installed, existing install untouched"
 fi
-for f in package.json package-lock.json LICENSE README.md install.sh; do
-  [ -f "$SRC/$f" ] && cp "$SRC/$f" "$APP_DIR/$f"
-done
-if [ "$SOURCE_MODE" = "1" ] && [ ! -d "$APP_DIR/node_modules/pg" ]; then
+[ -d "$SRC/node_modules" ] && cp -R "$SRC/node_modules" "$STAGED/node_modules"
+
+npm_ci_in() {
+  # $1 = directory. Always a clean production install from the lockfile;
+  # never reuse node_modules from a previous version (a new dependency
+  # such as uqr would be missing and the server would crash-loop).
   NPM_CLI="$(dirname "$(dirname "$NODE_BIN")")/lib/node_modules/npm/bin/npm-cli.js"
   [ -f "$NPM_CLI" ] || NPM_CLI="/usr/lib/node_modules/npm/bin/npm-cli.js"
-  log "Installing production dependencies (no frontend build on this machine)..."
+  log "Installing production dependencies with npm ci (no frontend build on this machine)..."
   if command -v npm >/dev/null 2>&1; then
-    (cd "$APP_DIR" && NODE_OPTIONS=--max-old-space-size=512 npm ci --omit=dev --ignore-scripts --no-audit --no-fund) \
-      || die "production dependency install failed"
+    (cd "$1" && NODE_OPTIONS=--max-old-space-size=512 npm ci --omit=dev --ignore-scripts --no-audit --no-fund)
   elif [ -f "$NPM_CLI" ]; then
-    (cd "$APP_DIR" && NODE_OPTIONS=--max-old-space-size=512 "$NODE_BIN" "$NPM_CLI" ci --omit=dev --ignore-scripts --no-audit --no-fund) \
-      || die "production dependency install failed"
+    (cd "$1" && NODE_OPTIONS=--max-old-space-size=512 "$NODE_BIN" "$NPM_CLI" ci --omit=dev --ignore-scripts --no-audit --no-fund)
   else
-    die "npm was not found; cannot install production dependencies"
+    log "npm was not found; cannot install production dependencies"
+    return 1
+  fi
+}
+verify_staged() {
+  # Syntax-check the server and actually import every runtime dependency
+  # the server needs, in staging, before anything live is replaced.
+  "$NODE_BIN" --check "$STAGED/server/server.mjs" 2>>"$INSTALL_LOG" || return 1
+  (cd "$STAGED" && "$NODE_BIN" --input-type=module -e \
+    "await import('uqr'); await import('pg'); console.log('dependencies import OK');" \
+    >>"$INSTALL_LOG" 2>&1)
+}
+if [ "$SOURCE_MODE" = "1" ]; then
+  # Source mode: npm ci ALWAYS, even if a previous install already has
+  # some node_modules (e.g. pg) — that reuse is what broke upgrades.
+  rm -rf "$STAGED/node_modules"
+  npm_ci_in "$STAGED" || die "production dependency install (npm ci) failed in staging; existing install untouched"
+  verify_staged || die "staged Nova Horizon ${VERSION} failed dependency import verification; existing install untouched"
+else
+  if ! verify_staged; then
+    log "Bundled dependencies incomplete; reinstalling them with npm ci in staging..."
+    rm -rf "$STAGED/node_modules"
+    npm_ci_in "$STAGED" || die "production dependency install (npm ci) failed in staging; existing install untouched"
+    verify_staged || die "staged Nova Horizon ${VERSION} failed dependency import verification; existing install untouched"
   fi
 fi
-chmod +x "$APP_DIR/install.sh" 2>/dev/null || true
+log "Staged Nova Horizon ${VERSION} verified (server syntax + uqr/pg imports)."
 
-RUN_USER=$(id -un)
+# --- Service user (before PostgreSQL or file ownership work) ---
 if [ "$(id -u)" = "0" ]; then
   if ! id nova-horizon >/dev/null 2>&1; then
     useradd --system --home-dir "$APP_DIR" --shell /usr/sbin/nologin nova-horizon 2>/dev/null \
@@ -183,7 +258,6 @@ if [ "$(id -u)" = "0" ]; then
   fi
   id nova-horizon >/dev/null 2>&1 && RUN_USER=nova-horizon
 fi
-# The service user must own its home before PostgreSQL initdb runs as it.
 chown "$RUN_USER" "$APP_DIR" 2>/dev/null || true
 as_run_user() {
   if [ "$RUN_USER" != "$(id -un)" ]; then
@@ -192,11 +266,98 @@ as_run_user() {
   else "$@"; fi
 }
 
-PG_OK=0; DB_URL=""
+db_verify() {
+  # $1 = DATABASE_URL. Timed SELECT 1 using the staged pg driver;
+  # never hangs the installer on a dead database.
+  (cd "$STAGED" && HORIZON_VERIFY_DB_URL="$1" "$NODE_BIN" --input-type=module -e '
+    const { default: pg } = await import("pg");
+    const pool = new pg.Pool({
+      connectionString: process.env.HORIZON_VERIFY_DB_URL,
+      connectionTimeoutMillis: 5000,
+      query_timeout: 5000,
+      max: 1,
+    });
+    try {
+      await Promise.race([
+        pool.query("SELECT 1"),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("database verify timed out after 8s")), 8000)),
+      ]);
+      console.log("database SELECT 1 OK");
+    } finally {
+      await pool.end().catch(() => {});
+    }
+  ' >>"$INSTALL_LOG" 2>&1)
+}
+find_pgbin() {
+  if [ -f "$APP_DIR/data/pgbin" ]; then cat "$APP_DIR/data/pgbin"; return 0; fi
+  _initdb=$(command -v initdb 2>/dev/null || ls /usr/lib/postgresql/*/bin/initdb 2>/dev/null | sort -V | tail -1)
+  [ -n "$_initdb" ] && dirname "$_initdb"
+  return 0
+}
+try_start_local_postgres() {
+  _pgbin=$(find_pgbin)
+  if [ -n "$_pgbin" ] && [ -x "$_pgbin/pg_ctl" ] && [ -f "$APP_DIR/data/pgdata/PG_VERSION" ]; then
+    log "Trying to start the existing local PostgreSQL cluster in $APP_DIR/data/pgdata..."
+    chown -R "$RUN_USER" "$APP_DIR/data" 2>/dev/null || true
+    as_run_user "$_pgbin/pg_ctl" -D "$APP_DIR/data/pgdata" -l "$APP_DIR/data/postgres.log" -w -t 20 start >>"$INSTALL_LOG" 2>&1 || true
+  fi
+}
+
+# --- Verify an existing database before replacing anything ---
+EXISTING_DB=0
 if [ -f "$APP_DIR/.env" ] && grep -q '^DATABASE_URL=postgres' "$APP_DIR/.env"; then
   DB_URL=$(grep '^DATABASE_URL=' "$APP_DIR/.env" | cut -d= -f2-)
-  PG_OK=1; log "Keeping existing PostgreSQL configuration."
-elif [ "${HORIZON_PG:-auto}" != "off" ]; then
+  EXISTING_DB=1
+  log "Existing PostgreSQL configuration found; verifying it answers (timed SELECT 1)..."
+  if ! db_verify "$DB_URL"; then
+    try_start_local_postgres
+    if ! db_verify "$DB_URL"; then
+      die "existing PostgreSQL did not answer a timed SELECT 1; nothing was replaced and data in $APP_DIR/data is untouched. Check $APP_DIR/data/postgres.log, fix PostgreSQL, then re-run the installer."
+    fi
+  fi
+  PG_OK=1
+  log "Existing PostgreSQL verified."
+fi
+
+# --- Snapshot previous code for rollback (data/certs/.env preserved) ---
+if [ -f "$APP_DIR/server/server.mjs" ]; then
+  HAD_PREVIOUS=1
+  log "Snapshotting previous install to $BACKUP_DIR for rollback (data untouched)..."
+  rm -rf "$BACKUP_DIR"
+  mkdir -p "$BACKUP_DIR"
+  for d in dist server node_modules public; do
+    [ -d "$APP_DIR/$d" ] && cp -R "$APP_DIR/$d" "$BACKUP_DIR/$d"
+  done
+  for f in package.json package-lock.json LICENSE README.md install.sh bootstrap.sh .env; do
+    [ -f "$APP_DIR/$f" ] && cp "$APP_DIR/$f" "$BACKUP_DIR/$f"
+  done
+fi
+
+stop_service() {
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet nova-horizon 2>/dev/null; then
+    systemctl stop nova-horizon 2>/dev/null || true
+  fi
+  if [ -f "$APP_DIR/horizon.pid" ]; then
+    _pid=$(cat "$APP_DIR/horizon.pid" 2>/dev/null || echo "")
+    if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
+      kill "$_pid" 2>/dev/null || true
+      _i=0
+      while [ $_i -lt 10 ] && kill -0 "$_pid" 2>/dev/null; do _i=$((_i+1)); sleep 1; done
+      kill -9 "$_pid" 2>/dev/null || true
+    fi
+    rm -f "$APP_DIR/horizon.pid"
+  fi
+}
+
+# --- Swap staged code in (only now is the live install touched) ---
+stop_service
+for d in dist server node_modules public; do rm -rf "$APP_DIR/$d"; done
+cp -R "$STAGED/." "$APP_DIR/"
+chmod +x "$APP_DIR/install.sh" 2>/dev/null || true
+log "Nova Horizon ${VERSION} code installed in $APP_DIR (data, certs and secrets preserved)."
+
+# --- PostgreSQL for a fresh install (existing verified above) ---
+if [ "$EXISTING_DB" = "0" ] && [ "${HORIZON_PG:-auto}" != "off" ]; then
   if ! command -v initdb >/dev/null 2>&1 && ! ls /usr/lib/postgresql/*/bin/initdb >/dev/null 2>&1; then
     log "Installing PostgreSQL..."
     case "$PM" in
@@ -205,7 +366,7 @@ elif [ "${HORIZON_PG:-auto}" != "off" ]; then
       apk) pm_install postgresql postgresql-contrib || true ;;
     esac
   fi
-  PGBIN=$(dirname "$(command -v initdb 2>/dev/null || ls /usr/lib/postgresql/*/bin/initdb 2>/dev/null | sort -V | tail -1)" 2>/dev/null || true)
+  PGBIN=$(find_pgbin)
   if [ -n "$PGBIN" ] && [ -x "$PGBIN/initdb" ]; then
     PGDATA="$APP_DIR/data/pgdata"
     chown -R "$RUN_USER" "$APP_DIR/data" 2>/dev/null || true
@@ -228,14 +389,20 @@ EOF
       printf '%s\n' "$PG_PORT" > "$APP_DIR/data/pgport"
     fi
     PG_PORT=$(cat "$APP_DIR/data/pgport" 2>/dev/null || echo 5433)
-    as_run_user "$PGBIN/pg_ctl" -D "$PGDATA" -l "$APP_DIR/data/postgres.log" -w start >/dev/null 2>&1 || true
-    if as_run_user "$PGBIN/pg_isready" -h 127.0.0.1 -p "$PG_PORT" >/dev/null 2>&1; then
-      as_run_user "$PGBIN/psql" -h 127.0.0.1 -p "$PG_PORT" -U horizon -d postgres -tc \
-        "SELECT 1 FROM pg_database WHERE datname='novahorizon'" | grep -q 1 \
-        || as_run_user "$PGBIN/createdb" -h 127.0.0.1 -p "$PG_PORT" -U horizon novahorizon
+    as_run_user "$PGBIN/pg_ctl" -D "$PGDATA" -l "$APP_DIR/data/postgres.log" -w -t 20 start >>"$INSTALL_LOG" 2>&1 || true
+    if as_run_user "$PGBIN/pg_isready" -h 127.0.0.1 -p "$PG_PORT" -t 5 >/dev/null 2>&1; then
+      if ! as_run_user env PGCONNECT_TIMEOUT=5 "$PGBIN/psql" -h 127.0.0.1 -p "$PG_PORT" -U horizon -d postgres -tc \
+          "SELECT 1 FROM pg_database WHERE datname='novahorizon'" 2>>"$INSTALL_LOG" | grep -q 1; then
+        as_run_user "$PGBIN/createdb" -h 127.0.0.1 -p "$PG_PORT" -U horizon novahorizon >>"$INSTALL_LOG" 2>&1 || true
+      fi
       DB_URL="postgres://horizon@127.0.0.1:${PG_PORT}/novahorizon"
-      PG_OK=1; log "PostgreSQL ready on 127.0.0.1:${PG_PORT} (loopback only)."
-      printf '%s\n' "$PGBIN" > "$APP_DIR/data/pgbin"
+      if db_verify "$DB_URL"; then
+        PG_OK=1; log "PostgreSQL ready and verified on 127.0.0.1:${PG_PORT} (loopback only)."
+        printf '%s\n' "$PGBIN" > "$APP_DIR/data/pgbin"
+      else
+        DB_URL=""
+        log "PostgreSQL started but did not pass a timed SELECT 1; Horizon will use its labeled local JSON storage instead."
+      fi
     fi
   fi
   [ "$PG_OK" = "1" ] || log "PostgreSQL could not be installed/started here; Horizon will use its labeled local JSON storage instead. Set DATABASE_URL later to move to PostgreSQL."
@@ -256,9 +423,6 @@ fi
 
 if [ -f "$APP_DIR/.env" ] && grep -q '^PORT=' "$APP_DIR/.env"; then
   PORT=$(grep '^PORT=' "$APP_DIR/.env" | cut -d= -f2)
-else
-  PORT=$("$NODE_BIN" -e 'const n=require("net");let p=Number(process.argv[1]);const t=()=>{const s=n.createServer();s.once("error",()=>{p++;if(p>Number(process.argv[1])+50){console.log(process.argv[1]);return}t()});s.listen(p,"0.0.0.0",()=>s.close(()=>console.log(p)))};t()' "$WANTED_PORT")
-  [ "$PORT" != "$WANTED_PORT" ] && log "Port $WANTED_PORT is in use; Nova Horizon will use free port $PORT."
 fi
 if [ ! -f "$APP_DIR/.env" ]; then
   SECRET=$(openssl rand -hex 32)
@@ -277,14 +441,28 @@ else
   if [ -n "$DB_URL" ] && ! grep -q '^DATABASE_URL=' "$APP_DIR/.env"; then printf 'DATABASE_URL=%s\n' "$DB_URL" >> "$APP_DIR/.env"; fi
   PORT=$(grep '^PORT=' "$APP_DIR/.env" | cut -d= -f2)
 fi
+
+# If an unrelated process now owns the recorded port, move to the next
+# free port and record it, instead of crash-looping on EADDRINUSE.
+FREE_PORT=$("$NODE_BIN" -e 'const n=require("net");let p=Number(process.argv[1]);const t=()=>{const s=n.createServer();s.once("error",()=>{p++;if(p>Number(process.argv[1])+50){console.log(process.argv[1]);return}t()});s.listen(p,"0.0.0.0",()=>s.close(()=>console.log(p)))};t()' "$PORT")
+if [ "$FREE_PORT" != "$PORT" ]; then
+  log "Port $PORT is in use by another process; Nova Horizon will use free port $FREE_PORT and record it in .env."
+  PORT="$FREE_PORT"
+  grep -v '^PORT=' "$APP_DIR/.env" > "$TMP/env.new" || true
+  printf 'PORT=%s\n' "$PORT" >> "$TMP/env.new"
+  cat "$TMP/env.new" > "$APP_DIR/.env"
+fi
 chown -R "$RUN_USER" "$APP_DIR" 2>/dev/null || true
 chmod 600 "$APP_DIR/.env" "$KEY" 2>/dev/null || true
+touch "$SERVICE_LOG" "$INSTALL_LOG" 2>/dev/null || true
+chown "$RUN_USER" "$SERVICE_LOG" "$INSTALL_LOG" 2>/dev/null || true
 
-STARTED=""
-if command -v systemctl >/dev/null 2>&1 && [ "$(id -u)" = "0" ] && [ -d /run/systemd/system ]; then
-  if [ "$PG_OK" = "1" ] && [ -f "$APP_DIR/data/pgbin" ]; then
-    PGBIN=$(cat "$APP_DIR/data/pgbin")
-    cat > /etc/systemd/system/nova-horizon-postgres.service <<EOF
+start_service() {
+  STARTED=""
+  if command -v systemctl >/dev/null 2>&1 && [ "$(id -u)" = "0" ] && [ -d /run/systemd/system ]; then
+    if [ "$PG_OK" = "1" ] && [ -f "$APP_DIR/data/pgbin" ]; then
+      PGBIN=$(cat "$APP_DIR/data/pgbin")
+      cat > /etc/systemd/system/nova-horizon-postgres.service <<EOF
 [Unit]
 Description=Nova Horizon PostgreSQL (loopback only)
 After=network.target
@@ -297,8 +475,8 @@ Restart=on-failure
 [Install]
 WantedBy=multi-user.target
 EOF
-  fi
-  cat > /etc/systemd/system/nova-horizon.service <<EOF
+    fi
+    cat > /etc/systemd/system/nova-horizon.service <<EOF
 [Unit]
 Description=Nova Horizon (own instance suite entrance)
 After=network.target nova-horizon-postgres.service
@@ -315,34 +493,81 @@ MemoryMax=1G
 [Install]
 WantedBy=multi-user.target
 EOF
-  systemctl daemon-reload
-  systemctl enable nova-horizon >/dev/null 2>&1 || true
-  [ "$PG_OK" = "1" ] && systemctl enable nova-horizon-postgres >/dev/null 2>&1 || true
-  systemctl restart nova-horizon && STARTED=systemd
-fi
-if [ -z "$STARTED" ]; then
-  cd "$APP_DIR"
+    systemctl daemon-reload || return 1
+    systemctl enable nova-horizon >/dev/null 2>&1 || true
+    [ "$PG_OK" = "1" ] && systemctl enable nova-horizon-postgres >/dev/null 2>&1 || true
+    if systemctl restart nova-horizon; then STARTED=systemd; return 0; fi
+    return 1
+  fi
   if [ "$RUN_USER" != "$(id -un)" ]; then
-    as_run_user sh -c "cd '$APP_DIR' && set -a && . ./.env && set +a && nohup '$NODE_BIN' server/server.mjs >> '$APP_DIR/data/horizon.log' 2>&1 & echo \$! > '$APP_DIR/horizon.pid'"
+    as_run_user sh -c "cd '$APP_DIR' && set -a && . ./.env && set +a && nohup '$NODE_BIN' server/server.mjs >> '$SERVICE_LOG' 2>&1 & echo \$! > '$APP_DIR/horizon.pid'" || return 1
   else
-    set -a; . ./.env; set +a
-    nohup "$NODE_BIN" server/server.mjs >> "$APP_DIR/data/horizon.log" 2>&1 &
-    echo $! > "$APP_DIR/horizon.pid"
+    (cd "$APP_DIR" && set -a && . ./.env && set +a && nohup "$NODE_BIN" server/server.mjs >> "$SERVICE_LOG" 2>&1 & echo $! > "$APP_DIR/horizon.pid") || return 1
   fi
   STARTED=detached
-fi
+  return 0
+}
 
-READY=""
-i=0
-while [ $i -lt 30 ]; do
-  if curl -ksf "https://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then READY=1; break; fi
-  i=$((i+1)); sleep 1
-done
-[ -n "$READY" ] || die "installed but did not answer on https://127.0.0.1:${PORT} - check $APP_DIR/data/horizon.log or: journalctl -u nova-horizon"
+health_check() {
+  # $1 = seconds to wait. Ready means answering /api/health, not merely
+  # a running process.
+  _wait="${1:-60}"
+  _i=0
+  while [ $_i -lt "$_wait" ]; do
+    if curl -ksf --connect-timeout 2 --max-time 3 "https://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1 \
+        || curl -sf --connect-timeout 2 --max-time 3 "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1; then
+      return 0
+    fi
+    _i=$((_i+1)); sleep 1
+  done
+  return 1
+}
+
+rollback() {
+  log "Rolling back to the previous Nova Horizon install in $BACKUP_DIR (data untouched)..."
+  stop_service
+  for d in dist server node_modules public; do
+    rm -rf "$APP_DIR/$d"
+    [ -d "$BACKUP_DIR/$d" ] && cp -R "$BACKUP_DIR/$d" "$APP_DIR/$d"
+  done
+  for f in package.json package-lock.json LICENSE README.md install.sh bootstrap.sh; do
+    [ -f "$BACKUP_DIR/$f" ] && cp "$BACKUP_DIR/$f" "$APP_DIR/$f"
+  done
+  if [ -f "$BACKUP_DIR/.env" ]; then
+    cp "$BACKUP_DIR/.env" "$APP_DIR/.env"
+    PORT=$(grep '^PORT=' "$APP_DIR/.env" | cut -d= -f2)
+    [ -n "$PORT" ] || PORT="$WANTED_PORT"
+  fi
+  chown -R "$RUN_USER" "$APP_DIR" 2>/dev/null || true
+  chmod 600 "$APP_DIR/.env" "$KEY" 2>/dev/null || true
+  if start_service && health_check 30; then
+    log "Rollback complete: previous version is answering on port $PORT again."
+    return 0
+  fi
+  log "Rollback restored the previous code but it did not answer on port $PORT within 30s."
+  return 1
+}
+
+log "Starting Nova Horizon ${VERSION} on port $PORT..."
+if ! start_service; then
+  if [ "$HAD_PREVIOUS" = "1" ]; then
+    rollback || true
+    die "Nova Horizon ${VERSION} service failed to start; previous version restored from $BACKUP_DIR. Data in $APP_DIR/data was not deleted."
+  fi
+  die "Nova Horizon ${VERSION} service failed to start. Data in $APP_DIR/data was not deleted."
+fi
+if ! health_check 60; then
+  if [ "$HAD_PREVIOUS" = "1" ]; then
+    rollback || true
+    die "Nova Horizon ${VERSION} did not answer https://127.0.0.1:${PORT}/api/health within 60s; previous version restored from $BACKUP_DIR. Data in $APP_DIR/data was not deleted."
+  fi
+  stop_service
+  die "Nova Horizon ${VERSION} did not answer https://127.0.0.1:${PORT}/api/health within 60s. Data in $APP_DIR/data was not deleted."
+fi
 
 log ""
 if [ "$PG_OK" = "1" ]; then STORAGE=PostgreSQL; else STORAGE="local JSON, labeled in Suite health"; fi
-log "Nova Horizon ${VERSION} is running ($STARTED, storage: $STORAGE)."
+log "Nova Horizon ${VERSION} is running and answering its health check ($STARTED, storage: $STORAGE)."
 log "Open:  https://${LAN_IP}:${PORT}"
 log "Create the first administrator there in the web GUI - setup closes permanently after that."
 log "First-opener warning: whoever opens that page first can claim the first administrator, so open it yourself now on your trusted network."
