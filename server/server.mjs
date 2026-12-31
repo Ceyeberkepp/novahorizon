@@ -16,13 +16,18 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createStore, newId } from './store.mjs';
-import { mailConfigFromEnv, mailStatus, sendMail } from './mailer.mjs';
+import { mailConfigFromEnv, sendMail } from './mailer.mjs';
+import {
+  DEFAULT_TEMPLATES, SAMPLE_VARS, SMTP_SETTING_KEY, TEMPLATES_SETTING_KEY,
+  decryptSecret, effectiveTemplates, encryptSecret, isEmail, renderTemplate,
+  smtpStatus, validateSmtpInput, validateTemplateInput,
+} from './email.mjs';
 import {
   HISTORY_SETTING_KEY, alertPayload, appendHistory, createMonitor,
   historyEntry, signWebhookBody, summarizeHistory,
 } from './monitor.mjs';
 
-export const VERSION = '0.8.1';
+export const VERSION = '0.9.0';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -131,13 +136,67 @@ export async function createHorizonServer(options = {}) {
   const secret = env.SESSION_SECRET || randomBytes(32).toString('hex');
   const fetchImpl = options.fetchImpl || fetch;
   const loginAttempts = new Map(); // ip+login -> {count, until}
-  const mail = mailConfigFromEnv(env);
+  const envMail = mailConfigFromEnv(env);
   const isHttps = (req) => Boolean(req.socket?.encrypted)
     || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
-  const publicBase = (req) => mail.publicUrl
+  const publicBase = (req) => envMail.publicUrl
     || `${isHttps(req) ? 'https' : 'http'}://${req.headers.host}`;
-  const sendHorizonMail = (message) => sendMail(mail, message,
-    options.mailConnect ? { connect: options.mailConnect } : {});
+  // Effective SMTP: Settings > Mail (saved by an admin, password
+  // encrypted at rest) wins; HORIZON_SMTP_* env is bootstrap fallback.
+  // Loaded per send so saving settings takes effect without restart.
+  async function mailRecord() {
+    const saved = await store.getSetting(SMTP_SETTING_KEY);
+    if (saved && (saved.host || saved.fromEmail)) return { record: saved, source: 'settings' };
+    if (envMail.configured) {
+      return { source: 'environment', record: {
+        host: envMail.host, port: envMail.port, encryption: envMail.encryption,
+        username: envMail.user, fromName: envMail.fromName || '',
+        fromEmail: envMail.from, passwordEncrypted: envMail.pass ? 'env' : null,
+        status: saved?.status, lastError: saved?.lastError,
+        lastTestAt: saved?.lastTestAt, verifiedAt: saved?.verifiedAt,
+      } };
+    }
+    return { record: saved || null, source: 'settings' };
+  }
+  async function mailConfig() {
+    const { record, source } = await mailRecord();
+    const status = smtpStatus(record, source);
+    if (!status.configured) return { ...status, pass: '', publicUrl: envMail.publicUrl };
+    const pass = source === 'environment' ? envMail.pass
+      : record.passwordEncrypted ? decryptSecret(record.passwordEncrypted, secret) : '';
+    return {
+      ...status, configured: true, user: record.username || '',
+      pass: pass ?? '', passwordDecryptFailed: Boolean(record.passwordEncrypted && pass === null),
+      from: record.fromEmail, fromName: record.fromName || '',
+      publicUrl: envMail.publicUrl,
+    };
+  }
+  async function recordMailTest(ok, error) {
+    const saved = (await store.getSetting(SMTP_SETTING_KEY)) || {};
+    const now = new Date().toISOString();
+    await store.setSetting(SMTP_SETTING_KEY, {
+      ...saved, status: ok ? 'verified' : 'failed',
+      lastError: ok ? null : String(error?.message || error || 'Test send failed').slice(0, 300),
+      lastTestAt: now, verifiedAt: ok ? now : (saved.verifiedAt || null),
+    });
+  }
+  async function sendHorizonMail(message) {
+    const config = await mailConfig();
+    if (!config.configured) throw new Error('SMTP is not configured on this Horizon instance');
+    if (config.passwordDecryptFailed) {
+      throw new Error('Saved SMTP password could not be decrypted (instance secret changed). Re-enter it in Settings > Mail.');
+    }
+    return sendMail(config, message,
+      options.mailConnect ? { connect: options.mailConnect } : {});
+  }
+  async function sendTemplateMail(key, to, vars, req) {
+    const stored = await store.getSetting(TEMPLATES_SETTING_KEY);
+    const template = effectiveTemplates(stored)[key];
+    const rendered = renderTemplate(template, vars,
+      { publicUrl: req ? publicBase(req) : envMail.publicUrl });
+    await sendHorizonMail({ to, ...rendered });
+    return rendered;
+  }
 
   const sign = (payload) => {
     const body = b64url(JSON.stringify(payload));
@@ -435,17 +494,14 @@ export async function createHorizonServer(options = {}) {
         console.error('[horizon] alert webhook failed:', error.message);
       }
     }
-    if (alertEmail && mail.configured) {
+    if (alertEmail && (await mailConfig()).configured) {
       try {
         const admins = (await store.listUsers())
           .filter((u) => u.role === 'admin' && !u.disabled && u.email);
         for (const admin of admins) {
-          await sendHorizonMail({
-            to: admin.email,
-            subject: `Nova Horizon: ${title}`,
-            text: [`Hello ${admin.displayName || admin.email},`, '', detail, '',
-              'Open Nova Horizon for live suite status.', '',
-              'Nova Horizon — Endless solutions. Endless support.'].join('\n'),
+          await sendTemplateMail('alert', admin.email, {
+            name: admin.displayName || admin.email, email: admin.email,
+            title, detail, appUrl: envMail.publicUrl || '',
           });
         }
       } catch (error) {
@@ -500,7 +556,7 @@ export async function createHorizonServer(options = {}) {
     enabled: monitor.enabled,
     intervalSeconds: monitor.intervalSeconds,
     webhookConfigured: Boolean(alertWebhookUrl),
-    emailAlerts: Boolean(alertEmail && mail.configured),
+    emailAlerts: Boolean(alertEmail), // sends only when SMTP is also configured
   });
 
   const novagate = {
@@ -569,7 +625,7 @@ export async function createHorizonServer(options = {}) {
           setupRequired: (await store.countUsers()) === 0,
           adminTotpRequired: env.HORIZON_ADMIN_TOTP_REQUIRED === 'true',
           externalOidc: { configured: novagate.configured, label: novagate.label },
-          mail: { configured: mail.configured },
+          mail: { configured: (await mailConfig()).configured, status: (await mailConfig()).status },
           store: store.kind,
         });
       }
@@ -628,7 +684,7 @@ export async function createHorizonServer(options = {}) {
 
       if (route === 'POST /api/auth/forgot-password') {
         const { email } = await readJson(req);
-        if (!mail.configured) {
+        if (!(await mailConfig()).configured) {
           // Honest: no mail sender is configured inside Horizon itself.
           return send(res, 200, {
             message: 'If that account exists, a reset link can be sent once NovaMail/SMTP is configured for this instance. Ask your administrator to reset it meanwhile.',
@@ -646,20 +702,11 @@ export async function createHorizonServer(options = {}) {
               resetExpiresAt: new Date(Date.now() + 3600 * 1000).toISOString(),
             });
             try {
-              await sendHorizonMail({
-                to: user.email,
-                subject: 'Reset your Nova Horizon password',
-                text: [
-                  `Hello ${user.displayName || user.email},`,
-                  '',
-                  'Use this link within 1 hour to reset your Nova Horizon password:',
-                  `${publicBase(req)}/?resetToken=${token}`,
-                  '',
-                  'If you did not ask for this, you can ignore this email.',
-                  '',
-                  'Nova Horizon — Endless solutions. Endless support.',
-                ].join('\n'),
-              });
+              await sendTemplateMail('forgot_password', user.email, {
+                name: user.displayName || user.email, email: user.email,
+                resetUrl: `${publicBase(req)}/?resetToken=${token}`,
+                expiresIn: '1 hour',
+              }, req);
               await activity(user, 'security', 'Password reset email sent', user.email);
             } catch (error) {
               console.error('[horizon] reset email failed:', error.message);
@@ -858,26 +905,21 @@ export async function createHorizonServer(options = {}) {
         if (route === 'POST /api/auth/email-verification/request') {
           await readJson(req);
           if (user.emailVerified) return send(res, 200, { message: 'Your email is already verified.' });
-          if (!mail.configured) {
-            return send(res, 501, {
-              error: 'Email sending is not configured on this Horizon instance yet (NovaMail/SMTP).',
+          if (!(await mailConfig()).configured) {
+            // Honest state, never a block or a loop: the account keeps
+            // working; an admin configures SMTP in Settings > Mail.
+            return send(res, 200, {
+              ok: false, configured: false, status: 'not_configured',
+              message: 'Email sending is not configured yet, so no verification email was sent. Your account still works; ask an administrator to configure SMTP in Settings > Mail.',
             });
           }
           const token = b64url(randomBytes(32));
           await store.updateUser(user.id, { verifyTokenHash: sha256(token) });
           try {
-            await sendHorizonMail({
-              to: user.email,
-              subject: 'Verify your Nova Horizon email',
-              text: [
-                `Hello ${user.displayName || user.email},`,
-                '',
-                'Confirm this email address for your Nova Horizon account:',
-                `${publicBase(req)}/?verifyToken=${token}`,
-                '',
-                'Nova Horizon — Endless solutions. Endless support.',
-              ].join('\n'),
-            });
+            await sendTemplateMail('verify_email', user.email, {
+              name: user.displayName || user.email, email: user.email,
+              verifyUrl: `${publicBase(req)}/?verifyToken=${token}`,
+            }, req);
           } catch (error) {
             return send(res, 502, { error: `Verification email could not be sent: ${error.message}` });
           }
@@ -950,7 +992,7 @@ export async function createHorizonServer(options = {}) {
             needsAttention.push({ severity: 'high', title: 'NovaCloud infrastructure needs attention',
               detail: 'NovaCloud reports its compute host(s) offline in its Horizon summary.' });
           }
-          if (user.role === 'admin' && !mail.configured) {
+          if (user.role === 'admin' && !(await mailConfig()).configured) {
             needsAttention.push({ severity: 'medium', title: 'Finish mail setup', detail: 'Password-reset and verification emails cannot be sent until SMTP (NovaMail) is configured for this instance. See Settings > Mail.' });
           }
           if (user.role === 'admin' && configured === 0) {
@@ -980,9 +1022,9 @@ export async function createHorizonServer(options = {}) {
                 label: 'NovaCloud infrastructure',
                 value: `${novaCloud.summary.hostsOnline ?? '—'} of ${novaCloud.summary.hosts ?? '—'} hosts · ${novaCloud.summary.vms ?? '—'} VMs · ${novaCloud.summary.containers ?? '—'} containers · ${novaCloud.summary.networks ?? '—'} networks`,
               }] : []),
-              { label: 'Mail sending', value: mail.configured ? 'Configured' : 'Not configured' },
+              { label: 'Mail sending', value: (await mailConfig()).status.replaceAll('_', ' ') },
               { label: 'Health monitoring', value: monitor.enabled
-                ? `Every ${monitor.intervalSeconds}s${alertWebhookUrl ? ' · webhook alerts' : ''}${alertEmail && mail.configured ? ' · email alerts' : ''}`
+                ? `Every ${monitor.intervalSeconds}s${alertWebhookUrl ? ' · webhook alerts' : ''}${alertEmail ? ' · email alerts when SMTP configured' : ''}`
                 : 'Dashboard checks only' },
               { label: 'Storage', value: store.kind === 'postgresql' ? 'PostgreSQL' : 'Local file (configure PostgreSQL)' },
             ],
@@ -1040,7 +1082,9 @@ export async function createHorizonServer(options = {}) {
           const users = await store.listUsers();
           return send(res, 200, {
             workspaceName: await workspaceNameFor(user),
-            mail: mailStatus(env),
+            mail: smtpStatus((await mailRecord()).record, (await mailRecord()).source),
+            emailTemplates: Object.values(effectiveTemplates(
+              await store.getSetting(TEMPLATES_SETTING_KEY))),
             monitoring: monitoringStatus(),
             apps: SUITE_APPS.map(([kind, name]) => ({ kind, name, ...config[kind] })),
             users: users.map((u) => ({
@@ -1097,30 +1141,119 @@ export async function createHorizonServer(options = {}) {
           });
         }
 
+        if (route === 'PUT /api/horizon/admin/mail') {
+          if (!adminOnly()) return;
+          const input = await readJson(req);
+          const { value, error } = validateSmtpInput(input);
+          if (error) return send(res, 400, { error });
+          const saved = (await store.getSetting(SMTP_SETTING_KEY)) || {};
+          // Password is write-only: a non-empty value replaces it,
+          // empty keeps the saved one, clearPassword removes it.
+          // It is encrypted at rest and never returned or logged.
+          let passwordEncrypted = saved.passwordEncrypted || null;
+          if (input.clearPassword) passwordEncrypted = null;
+          else if (typeof input.password === 'string' && input.password) {
+            passwordEncrypted = encryptSecret(input.password, secret);
+          }
+          const record = {
+            ...value, passwordEncrypted,
+            // Any settings change must be re-verified by a test send.
+            status: value.host && value.fromEmail ? 'configured_unverified' : 'not_configured',
+            lastError: null, lastTestAt: saved.lastTestAt || null, verifiedAt: null,
+          };
+          await store.setSetting(SMTP_SETTING_KEY, record);
+          await activity(user, 'setup', 'SMTP settings saved',
+            record.host ? `${record.host}:${record.port} (${record.encryption}) as ${record.fromEmail || '(no from address)'}` : '(cleared)');
+          return send(res, 200, { ok: true, mail: smtpStatus(record, 'settings') });
+        }
+
         if (route === 'POST /api/horizon/admin/mail/test') {
           if (!adminOnly()) return;
-          await readJson(req);
-          if (!mail.configured) {
-            return send(res, 501, { error: mailStatus(env).detail });
+          const { to } = await readJson(req);
+          const config = await mailConfig();
+          if (!config.configured) {
+            return send(res, 501, { error: config.detail, mail: config });
           }
+          const target = String(to || user.email).trim();
+          if (!isEmail(target)) return send(res, 400, { error: 'Enter a valid test recipient email address.' });
           try {
-            await sendHorizonMail({
-              to: user.email,
-              subject: 'Nova Horizon test email',
-              text: [
-                `Hello ${user.displayName || user.email},`,
-                '',
-                'Mail sending works on this Nova Horizon instance.',
-                'Password-reset and email-verification links will be sent from here.',
-                '',
-                'Nova Horizon — Endless solutions. Endless support.',
-              ].join('\n'),
-            });
+            await sendTemplateMail('test', target, {
+              name: user.displayName || user.email, email: target,
+            }, req);
           } catch (error) {
-            return send(res, 502, { error: `Test email could not be sent: ${error.message}` });
+            await recordMailTest(false, error);
+            const { record, source } = await mailRecord();
+            return send(res, 502, {
+              error: `Test email could not be sent: ${error.message}`,
+              mail: smtpStatus(record, source),
+            });
           }
-          await activity(user, 'setup', 'Test email sent', user.email);
-          return send(res, 200, { ok: true, message: `Test email sent to ${user.email}.` });
+          await recordMailTest(true);
+          await activity(user, 'setup', 'Test email sent', target);
+          const { record, source } = await mailRecord();
+          return send(res, 200, {
+            ok: true, message: `Test email sent to ${target}. SMTP verified.`,
+            mail: smtpStatus(record, source),
+          });
+        }
+
+        const templateMatch = url.pathname.match(
+          /^\/api\/horizon\/admin\/mail\/templates\/([a-z_]+)(\/(preview|test|reset))?$/);
+        if (templateMatch && ['GET', 'PUT', 'POST'].includes(req.method)) {
+          if (!adminOnly()) return;
+          const [, key, , action] = templateMatch;
+          if (!DEFAULT_TEMPLATES[key]) return send(res, 404, { error: 'Unknown email template.' });
+          const stored = (await store.getSetting(TEMPLATES_SETTING_KEY)) || {};
+          if (req.method === 'PUT' && !action) {
+            const { value, error } = validateTemplateInput(await readJson(req));
+            if (error) return send(res, 400, { error });
+            stored[key] = value;
+            await store.setSetting(TEMPLATES_SETTING_KEY, stored);
+            await activity(user, 'setup', 'Email template saved', key);
+            return send(res, 200, { ok: true, template: effectiveTemplates(stored)[key] });
+          }
+          if (req.method === 'POST' && action === 'reset') {
+            await readJson(req);
+            delete stored[key];
+            await store.setSetting(TEMPLATES_SETTING_KEY, stored);
+            await activity(user, 'setup', 'Email template reset to default', key);
+            return send(res, 200, { ok: true, template: effectiveTemplates(stored)[key] });
+          }
+          if (req.method === 'POST' && action === 'preview') {
+            const input = await readJson(req);
+            const draft = input.subject || input.body
+              ? { ...effectiveTemplates(stored)[key], ...input }
+              : effectiveTemplates(stored)[key];
+            const rendered = renderTemplate(draft, {
+              ...SAMPLE_VARS, name: user.displayName || SAMPLE_VARS.name,
+              appUrl: `${publicBase(req)}/`,
+              resetUrl: `${publicBase(req)}/?resetToken=SAMPLE`,
+              verifyUrl: `${publicBase(req)}/?verifyToken=SAMPLE`,
+            }, { publicUrl: publicBase(req) });
+            return send(res, 200, { ok: true, sample: true, ...rendered });
+          }
+          if (req.method === 'POST' && action === 'test') {
+            const { to } = await readJson(req);
+            const config = await mailConfig();
+            if (!config.configured) return send(res, 501, { error: config.detail, mail: config });
+            const target = String(to || user.email).trim();
+            if (!isEmail(target)) return send(res, 400, { error: 'Enter a valid test recipient email address.' });
+            try {
+              await sendTemplateMail(key, target, {
+                ...SAMPLE_VARS, name: user.displayName || SAMPLE_VARS.name, email: target,
+                appUrl: `${publicBase(req)}/`,
+                resetUrl: `${publicBase(req)}/?resetToken=SAMPLE`,
+                verifyUrl: `${publicBase(req)}/?verifyToken=SAMPLE`,
+              }, req);
+            } catch (error) {
+              await recordMailTest(false, error);
+              return send(res, 502, { error: `Template test email could not be sent: ${error.message}` });
+            }
+            await recordMailTest(true);
+            await activity(user, 'setup', 'Template test email sent', `${key} -> ${target}`);
+            return send(res, 200, { ok: true, message: `Test "${key}" email sent to ${target}.` });
+          }
+          return send(res, 200, { template: effectiveTemplates(stored)[key] });
         }
 
         if (route === 'PUT /api/horizon/admin/workspace') {
@@ -1157,7 +1290,19 @@ export async function createHorizonServer(options = {}) {
             createdAt: new Date().toISOString(),
           });
           await activity(user, 'setup', 'Person added', `${cleanEmail} (${created.role})`);
-          return send(res, 201, { user: publicUser(created) });
+          let inviteEmail = { sent: false, configured: (await mailConfig()).configured };
+          if (inviteEmail.configured) {
+            try {
+              await sendTemplateMail('invite', cleanEmail, {
+                name: created.displayName, email: cleanEmail, role: created.role,
+                appUrl: `${publicBase(req)}/`,
+              }, req);
+              inviteEmail = { sent: true, configured: true };
+            } catch (error) {
+              inviteEmail = { sent: false, configured: true, error: error.message.slice(0, 300) };
+            }
+          }
+          return send(res, 201, { user: publicUser(created), inviteEmail });
         }
 
         const adminUserMatch = url.pathname.match(

@@ -84,15 +84,24 @@ See `.env.example`. Highlights:
   bypasses). Unconfigured tiles say "not configured" — no fake online
   states. Optional per app: `HORIZON_APP_<APP>_LAUNCH_PATH` (e.g.
   `/auth/novagate`) + `HORIZON_APP_<APP>_SSO=1` for SSO launch.
-- Mail sending (v0.5): `HORIZON_SMTP_HOST` / `HORIZON_SMTP_PORT` /
-  `HORIZON_SMTP_USER` / `HORIZON_SMTP_PASS` / `HORIZON_SMTP_FROM`
-  (point it at NovaMail submission or any SMTP server; STARTTLS when
-  offered, implicit TLS on 465 or `HORIZON_SMTP_SECURE=1`). Forgot-password
-  then emails a real 1-hour reset link (same generic answer whether or
-  not the account exists), email verification sends for real, and
-  Settings > Mail shows the configuration (never the password) with a
-  send-test-email button. `HORIZON_PUBLIC_URL` sets the link base.
-  Unconfigured, Horizon says so plainly and admins issue reset links.
+- Mail sending (v0.9): configure SMTP in **Settings > Mail** — host,
+  port, encryption (STARTTLS/SSL/none), username, write-only password
+  (encrypted at rest with the instance secret, never returned by the
+  API or logged), from name/address — then **Send test email**.
+  Status is honest: `not_configured` / `configured_unverified` /
+  `verified` (only after a test send the SMTP server accepts) /
+  `failed` with the server error. `HORIZON_SMTP_*` env remains a
+  bootstrap fallback; Settings wins once saved. For Cyverax BonoHost
+  mail the mailbox is contact@cyverax.com — confirm host/port in
+  BonoHost webmail settings; Horizon does not guess them.
+  Branded HTML templates (forgot-password, verify-email, invite,
+  suite alert, test) are editable in Settings with `{{variables}}`,
+  sample preview, template test send, reset to default, and their own
+  footer/app-signature block (separate from any webmail signature).
+  Forgot-password, verification, invite-on-add-person, and alert mail
+  all send through these templates. Unconfigured, Horizon says so
+  plainly, accounts keep working, and admins issue reset links.
+  `HORIZON_PUBLIC_URL` sets the link/logo base.
 - Health monitoring (v0.8): every real probe — dashboard loads and a
   background monitor (`HORIZON_MONITOR_INTERVAL_SECONDS`, default 300,
   minimum 30, `0` disables the background monitor) — is recorded
