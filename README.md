@@ -84,7 +84,7 @@ See `.env.example`. Highlights:
   bypasses). Unconfigured tiles say "not configured" — no fake online
   states. Optional per app: `HORIZON_APP_<APP>_LAUNCH_PATH` (e.g.
   `/auth/novagate`) + `HORIZON_APP_<APP>_SSO=1` for SSO launch.
-- Mail sending (v0.9.1): configure SMTP in **Settings > Mail** — host,
+- Mail sending (v0.9.1, still in v0.10.0): configure SMTP in **Settings > Mail** — host,
   port, encryption (STARTTLS/SSL/none), username, write-only password
   (encrypted at rest with the instance secret, never returned by the
   API or logged), from name/address — then **Send test email**.
@@ -109,6 +109,17 @@ See `.env.example`. Highlights:
   labelling each candidate discovered / provider-preset / guessed.
   Apply fills the SMTP fields; the password is still entered by the
   admin, and only a test send verifies. Manual fields remain.
+- Polish (v0.10.0): collapsible sidebar (persisted per person),
+  auto-fit layout from phone to wide desktop, working top workspace
+  switcher / calendar / notifications / profile menus, multiple
+  workspaces (create/rename/delete, members), per-workspace and
+  per-person app enable/disable enforced in the launcher and on
+  launch, an Integrations view with live Test connection and honest
+  next steps, a per-workspace Calendar, profile + preferences
+  (theme/density/landing tab/timezone/reduce motion) in Settings,
+  and two-factor enrollment by QR code (manual secret as backup).
+  Existing v0.9.x data upgrades in place; the old single workspace
+  becomes the first workspace with everyone in it.
 - Health monitoring (v0.8): every real probe — dashboard loads and a
   background monitor (`HORIZON_MONITOR_INTERVAL_SECONDS`, default 300,
   minimum 30, `0` disables the background monitor) — is recorded

@@ -16,6 +16,7 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createStore, newId } from './store.mjs';
+import { renderSVG } from 'uqr';
 import { mailConfigFromEnv, sendMail } from './mailer.mjs';
 import {
   DEFAULT_TEMPLATES, SAMPLE_VARS, SMTP_SETTING_KEY, TEMPLATES_SETTING_KEY,
@@ -27,7 +28,7 @@ import {
   historyEntry, signWebhookBody, summarizeHistory,
 } from './monitor.mjs';
 
-export const VERSION = '0.9.1';
+export const VERSION = '0.10.0';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -314,6 +315,98 @@ export async function createHorizonServer(options = {}) {
   async function workspaceNameFor(user) {
     return (await store.getSetting('workspaceName'))
       || user?.workspaceName || env.HORIZON_WORKSPACE_NAME || null;
+  }
+
+  // --- Workspaces, per-workspace/per-user app access, preferences,
+  // calendar. All persisted through horizon_settings (PostgreSQL or the
+  // JSON fallback), so no schema migration is needed on upgrade and a
+  // v0.9.x instance keeps its users/apps/mail exactly as they were.
+  const cleanAppAccess = (input) => {
+    const out = {};
+    if (input && typeof input === 'object') {
+      for (const [kind] of SUITE_APPS) {
+        if (typeof input[kind] === 'boolean') out[kind] = input[kind];
+      }
+    }
+    return out;
+  };
+  const cleanUserAppAccess = (input) => {
+    const out = {};
+    if (input && typeof input === 'object') {
+      for (const [userId, access] of Object.entries(input).slice(0, 500)) {
+        const cleaned = cleanAppAccess(access);
+        if (Object.keys(cleaned).length) out[String(userId).slice(0, 80)] = cleaned;
+      }
+    }
+    return out;
+  };
+  async function loadWorkspaces() {
+    const saved = await store.getSetting('workspaces');
+    if (Array.isArray(saved) && saved.length) {
+      return saved.map((w) => ({
+        id: String(w.id), name: String(w.name || 'Workspace').slice(0, 120),
+        description: String(w.description || '').slice(0, 400),
+        createdAt: w.createdAt || null,
+        memberIds: Array.isArray(w.memberIds) ? w.memberIds.map(String) : [],
+        appAccess: cleanAppAccess(w.appAccess),
+        userAppAccess: cleanUserAppAccess(w.userAppAccess),
+      }));
+    }
+    const users = await store.listUsers();
+    const legacyName = await workspaceNameFor(users[0] || null);
+    const initial = [{
+      id: 'default', name: legacyName || 'My Workspace',
+      description: '', createdAt: new Date().toISOString(),
+      memberIds: users.map((u) => u.id), appAccess: {}, userAppAccess: {},
+    }];
+    await store.setSetting('workspaces', initial);
+    return initial;
+  }
+  async function saveWorkspaces(list) {
+    await store.setSetting('workspaces', list);
+    if (list[0]) await store.setSetting('workspaceName', list[0].name);
+    return list;
+  }
+  const visibleWorkspaces = (list, user) => (user.role === 'admin'
+    ? list : list.filter((w) => w.memberIds.includes(user.id)));
+  async function activeWorkspace(user, requestedId = null) {
+    const list = await loadWorkspaces();
+    const visible = visibleWorkspaces(list, user);
+    const prefs = (await store.getSetting('activeWorkspaceByUser')) || {};
+    const wanted = requestedId || prefs[user.id];
+    const active = visible.find((w) => w.id === wanted) || visible[0] || null;
+    return { list, visible, active };
+  }
+  // Effective access: an explicit per-user override wins, otherwise the
+  // workspace switch, otherwise enabled (the pre-v0.10 behaviour).
+  const appEnabledFor = (workspace, user, kind) => {
+    if (!workspace) return false;
+    const override = workspace.userAppAccess?.[user.id]?.[kind];
+    if (typeof override === 'boolean') return override;
+    if (typeof workspace.appAccess?.[kind] === 'boolean') return workspace.appAccess[kind];
+    return true;
+  };
+  const publicWorkspace = (w, user) => ({
+    id: w.id, name: w.name, description: w.description,
+    createdAt: w.createdAt, memberIds: w.memberIds,
+    memberCount: w.memberIds.length,
+    appAccess: Object.fromEntries(SUITE_APPS.map(([kind]) => [
+      kind, typeof w.appAccess?.[kind] === 'boolean' ? w.appAccess[kind] : true])),
+    userAppAccess: w.userAppAccess || {},
+    enabledApps: SUITE_APPS.filter(([kind]) => appEnabledFor(w, user, kind))
+      .map(([kind]) => kind),
+  });
+  const DEFAULT_PREFERENCES = {
+    theme: 'system', density: 'comfortable', sidebarCollapsed: false,
+    landingTab: 'apps', timezone: '', reduceMotion: false,
+  };
+  async function preferencesFor(user) {
+    const all = (await store.getSetting('userPreferences')) || {};
+    return { ...DEFAULT_PREFERENCES, ...(all[user.id] || {}) };
+  }
+  async function loadCalendarEvents() {
+    const saved = await store.getSetting('calendarEvents');
+    return Array.isArray(saved) ? saved : [];
   }
 
   // Tile probes are cached briefly so the dashboard does not hammer
@@ -934,7 +1027,15 @@ export async function createHorizonServer(options = {}) {
           }
           const secretValue = totpSecret();
           await store.updateUser(user.id, { totpSecret: secretValue, totpEnabled: false });
-          return send(res, 200, { secret: secretValue });
+          const label = encodeURIComponent(`Nova Horizon:${user.email}`);
+          const otpauthUrl = `otpauth://totp/${label}?secret=${secretValue}`
+            + '&issuer=Nova%20Horizon&algorithm=SHA1&digits=6&period=30';
+          // QR first (scan it), manual secret as backup. The SVG is
+          // generated locally; the secret never leaves this instance.
+          return send(res, 200, {
+            secret: secretValue, otpauthUrl,
+            qrSvg: renderSVG(otpauthUrl, { border: 2 }),
+          });
         }
 
         if (route === 'POST /api/auth/totp/confirm') {
@@ -967,10 +1068,13 @@ export async function createHorizonServer(options = {}) {
         if (route === 'GET /api/horizon/home') {
           const refresh = url.searchParams.get('refresh') === '1';
           const config = await suiteConfig();
-          const [tiles, novaCloud] = await Promise.all([
+          const { visible, active } = await activeWorkspace(
+            user, url.searchParams.get('workspaceId'));
+          const [allTiles, novaCloud] = await Promise.all([
             Promise.all(SUITE_APPS.map(([k, n]) => probeTile(k, n, config, refresh))),
             probeNovaCloud(refresh),
           ]);
+          const tiles = allTiles.filter((t) => appEnabledFor(active, user, t.kind));
           await recordProbes(tiles);
           const history = await loadHistory();
           for (const tile of tiles) tile.history = summarizeHistory(history, tile.kind);
@@ -1007,7 +1111,13 @@ export async function createHorizonServer(options = {}) {
           }
           return send(res, 200, {
             user: publicUser(user),
-            workspaceName: await workspaceNameFor(user),
+            workspaceName: active ? active.name : await workspaceNameFor(user),
+            workspaces: visible.map((w) => publicWorkspace(w, user)),
+            activeWorkspaceId: active ? active.id : null,
+            preferences: await preferencesFor(user),
+            disabledApps: SUITE_APPS
+              .filter(([kind]) => !appEnabledFor(active, user, kind))
+              .map(([kind, name]) => ({ kind, name })),
             tagline: 'Endless solutions. Endless support.',
             tiles, needsAttention,
             suiteHealth: [
@@ -1050,6 +1160,12 @@ export async function createHorizonServer(options = {}) {
           const kind = launchMatch[1];
           const app = SUITE_APPS.find(([k]) => k === kind);
           if (!app) return send(res, 404, { error: 'Unknown Nova app.' });
+          const { active } = await activeWorkspace(user);
+          if (!appEnabledFor(active, user, kind)) {
+            return send(res, 403, {
+              error: `${app[1]} is turned off for you in ${active ? active.name : 'this workspace'}. Ask an administrator to enable it in Settings > Workspaces.`,
+            });
+          }
           const { url: appUrl, launchPath, sso } = (await suiteConfig())[kind];
           if (!appUrl) return send(res, 501, { error: `${app[1]} is not configured on this Horizon instance yet.` });
           // SSO launch deep-links to the app's own NovaGate login start;
@@ -1086,6 +1202,8 @@ export async function createHorizonServer(options = {}) {
             emailTemplates: Object.values(effectiveTemplates(
               await store.getSetting(TEMPLATES_SETTING_KEY))),
             monitoring: monitoringStatus(),
+            workspaces: (await loadWorkspaces()).map((w) => publicWorkspace(w, user)),
+            preferences: await preferencesFor(user),
             apps: SUITE_APPS.map(([kind, name]) => ({ kind, name, ...config[kind] })),
             users: users.map((u) => ({
               ...publicUser(u), createdAt: u.createdAt || null,
@@ -1271,6 +1389,10 @@ export async function createHorizonServer(options = {}) {
           const { workspaceName } = await readJson(req);
           const name = String(workspaceName || '').trim().slice(0, 120);
           await store.setSetting('workspaceName', name || null);
+          if (name) {
+            const list = await loadWorkspaces();
+            if (list[0]) { list[0].name = name; await saveWorkspaces(list); }
+          }
           await activity(user, 'setup', 'Workspace name saved', name || '(cleared)');
           return send(res, 200, { ok: true, workspaceName: name || null });
         }
@@ -1351,6 +1473,253 @@ export async function createHorizonServer(options = {}) {
           await activity(user, 'security',
             disabled ? 'Account disabled' : 'Account enabled', target.email);
           return send(res, 200, { user: publicUser(updated) });
+        }
+
+        // --- Workspaces: switch (any member), create/rename/delete and
+        // per-workspace + per-user app access (admin).
+        if (route === 'POST /api/horizon/workspaces/active') {
+          const { workspaceId } = await readJson(req);
+          const { visible, active } = await activeWorkspace(user, String(workspaceId || ''));
+          if (!active || active.id !== String(workspaceId || '')) {
+            return send(res, 403, { error: 'You are not a member of that workspace.' });
+          }
+          const prefs = (await store.getSetting('activeWorkspaceByUser')) || {};
+          prefs[user.id] = active.id;
+          await store.setSetting('activeWorkspaceByUser', prefs);
+          await activity(user, 'workspace', 'Switched workspace', active.name);
+          return send(res, 200, {
+            ok: true, activeWorkspaceId: active.id,
+            workspaces: visible.map((w) => publicWorkspace(w, user)),
+          });
+        }
+        if (route === 'POST /api/horizon/admin/workspaces') {
+          if (!adminOnly()) return;
+          const { name, description, memberIds, appAccess } = await readJson(req);
+          const cleanName = String(name || '').trim().slice(0, 120);
+          if (!cleanName) return send(res, 400, { error: 'Give the workspace a name.' });
+          const list = await loadWorkspaces();
+          if (list.some((w) => w.name.toLowerCase() === cleanName.toLowerCase())) {
+            return send(res, 409, { error: 'A workspace with that name already exists.' });
+          }
+          const users = await store.listUsers();
+          const members = Array.isArray(memberIds)
+            ? memberIds.map(String).filter((id) => users.some((u) => u.id === id))
+            : users.map((u) => u.id);
+          if (!members.includes(user.id)) members.push(user.id);
+          const created = {
+            id: newId(), name: cleanName,
+            description: String(description || '').trim().slice(0, 400),
+            createdAt: new Date().toISOString(), memberIds: members,
+            appAccess: cleanAppAccess(appAccess), userAppAccess: {},
+          };
+          list.push(created);
+          await saveWorkspaces(list);
+          await activity(user, 'workspace', 'Workspace created', cleanName);
+          return send(res, 201, { workspace: publicWorkspace(created, user),
+            workspaces: list.map((w) => publicWorkspace(w, user)) });
+        }
+        const workspaceMatch = url.pathname.match(
+          /^\/api\/horizon\/admin\/workspaces\/([^/]+)$/);
+        if (workspaceMatch && (req.method === 'PUT' || req.method === 'DELETE')) {
+          if (!adminOnly()) return;
+          const list = await loadWorkspaces();
+          const target = list.find((w) => w.id === decodeURIComponent(workspaceMatch[1]));
+          if (!target) return send(res, 404, { error: 'Workspace not found.' });
+          if (req.method === 'DELETE') {
+            if (list.length <= 1) {
+              return send(res, 400, { error: 'Keep at least one workspace.' });
+            }
+            const remaining = list.filter((w) => w.id !== target.id);
+            await saveWorkspaces(remaining);
+            const prefs = (await store.getSetting('activeWorkspaceByUser')) || {};
+            for (const [uid, wid] of Object.entries(prefs)) {
+              if (wid === target.id) prefs[uid] = remaining[0].id;
+            }
+            await store.setSetting('activeWorkspaceByUser', prefs);
+            await activity(user, 'workspace', 'Workspace deleted', target.name);
+            return send(res, 200, { ok: true,
+              workspaces: remaining.map((w) => publicWorkspace(w, user)) });
+          }
+          const body = await readJson(req);
+          if (body.name !== undefined) {
+            const cleanName = String(body.name || '').trim().slice(0, 120);
+            if (!cleanName) return send(res, 400, { error: 'Give the workspace a name.' });
+            if (list.some((w) => w.id !== target.id
+              && w.name.toLowerCase() === cleanName.toLowerCase())) {
+              return send(res, 409, { error: 'A workspace with that name already exists.' });
+            }
+            target.name = cleanName;
+          }
+          if (body.description !== undefined) {
+            target.description = String(body.description || '').trim().slice(0, 400);
+          }
+          if (body.memberIds !== undefined) {
+            const users = await store.listUsers();
+            target.memberIds = Array.isArray(body.memberIds)
+              ? body.memberIds.map(String).filter((id) => users.some((u) => u.id === id))
+              : target.memberIds;
+            if (!target.memberIds.includes(user.id)) target.memberIds.push(user.id);
+          }
+          if (body.appAccess !== undefined) target.appAccess = cleanAppAccess(body.appAccess);
+          if (body.userAppAccess !== undefined) {
+            target.userAppAccess = cleanUserAppAccess(body.userAppAccess);
+          }
+          await saveWorkspaces(list);
+          await activity(user, 'workspace', 'Workspace updated', target.name);
+          return send(res, 200, { workspace: publicWorkspace(target, user),
+            workspaces: list.map((w) => publicWorkspace(w, user)) });
+        }
+
+        // --- Preferences + profile (more Settings, per person).
+        if (route === 'GET /api/horizon/preferences') {
+          return send(res, 200, { preferences: await preferencesFor(user) });
+        }
+        if (route === 'PUT /api/horizon/preferences') {
+          const body = await readJson(req);
+          const current = await preferencesFor(user);
+          const next = { ...current };
+          if (['system', 'light', 'dark'].includes(body.theme)) next.theme = body.theme;
+          if (['comfortable', 'compact'].includes(body.density)) next.density = body.density;
+          if (typeof body.sidebarCollapsed === 'boolean') next.sidebarCollapsed = body.sidebarCollapsed;
+          if (['apps', 'activity', 'health', 'calendar', 'integrations'].includes(body.landingTab)) {
+            next.landingTab = body.landingTab;
+          }
+          if (typeof body.reduceMotion === 'boolean') next.reduceMotion = body.reduceMotion;
+          if (typeof body.timezone === 'string') {
+            const tz = body.timezone.trim().slice(0, 80);
+            if (tz) {
+              try { Intl.DateTimeFormat('en-US', { timeZone: tz }); } catch {
+                return send(res, 400, { error: 'That timezone is not recognized (use e.g. America/New_York).' });
+              }
+            }
+            next.timezone = tz;
+          }
+          const all = (await store.getSetting('userPreferences')) || {};
+          all[user.id] = next;
+          await store.setSetting('userPreferences', all);
+          return send(res, 200, { preferences: next });
+        }
+        if (route === 'PUT /api/auth/profile') {
+          const { displayName } = await readJson(req);
+          const clean = String(displayName || '').trim().slice(0, 120);
+          if (!clean) return send(res, 400, { error: 'Enter your name.' });
+          const updated = await store.updateUser(user.id, { displayName: clean });
+          await activity(user, 'profile', 'Profile updated', clean);
+          return send(res, 200, { user: publicUser(updated) });
+        }
+
+        // --- Calendar: real events people create here, scoped to a
+        // workspace they belong to. No invented events.
+        if (route === 'GET /api/horizon/calendar') {
+          const { visible, active } = await activeWorkspace(
+            user, url.searchParams.get('workspaceId'));
+          const visibleIds = new Set(visible.map((w) => w.id));
+          const events = (await loadCalendarEvents())
+            .filter((e) => visibleIds.has(e.workspaceId)
+              && (!active || e.workspaceId === active.id))
+            .sort((a, b) => String(a.start).localeCompare(String(b.start)));
+          return send(res, 200, {
+            workspaceId: active ? active.id : null, events,
+            note: events.length ? '' : 'No events in this workspace yet. Add the first one.',
+          });
+        }
+        if (route === 'POST /api/horizon/calendar/events') {
+          const body = await readJson(req);
+          const { visible, active } = await activeWorkspace(
+            user, body.workspaceId ? String(body.workspaceId) : null);
+          if (!active || !visible.some((w) => w.id === active.id)) {
+            return send(res, 403, { error: 'You are not a member of that workspace.' });
+          }
+          const title = String(body.title || '').trim().slice(0, 200);
+          const start = new Date(body.start || '');
+          const end = body.end ? new Date(body.end) : new Date(start.getTime() + 3600000);
+          if (!title || Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())
+            || end <= start) {
+            return send(res, 400, { error: 'Give the event a title and a valid start/end.' });
+          }
+          const event = {
+            id: newId(), title, start: start.toISOString(), end: end.toISOString(),
+            notes: String(body.notes || '').trim().slice(0, 1000),
+            workspaceId: active.id, createdBy: user.id,
+            createdByName: user.displayName, createdAt: new Date().toISOString(),
+          };
+          const events = await loadCalendarEvents();
+          events.push(event);
+          await store.setSetting('calendarEvents', events.slice(-2000));
+          await activity(user, 'calendar', 'Event created', `${title} (${active.name})`);
+          return send(res, 201, { event });
+        }
+        const calendarMatch = url.pathname.match(
+          /^\/api\/horizon\/calendar\/events\/([^/]+)$/);
+        if (calendarMatch && req.method === 'DELETE') {
+          const events = await loadCalendarEvents();
+          const target = events.find((e) => e.id === decodeURIComponent(calendarMatch[1]));
+          if (!target) return send(res, 404, { error: 'Event not found.' });
+          if (user.role !== 'admin' && target.createdBy !== user.id) {
+            return send(res, 403, { error: 'Only the event creator or an administrator can delete it.' });
+          }
+          await store.setSetting('calendarEvents',
+            events.filter((e) => e.id !== target.id));
+          await activity(user, 'calendar', 'Event deleted', target.title);
+          return send(res, 200, { ok: true });
+        }
+
+        // --- Integrations: one honest status/setup view over every
+        // suite app plus NovaCloud/NovaGate/mail, with a live test.
+        if (route === 'GET /api/horizon/integrations') {
+          const config = await suiteConfig();
+          const { active } = await activeWorkspace(user);
+          const [tiles, novaCloud] = await Promise.all([
+            Promise.all(SUITE_APPS.map(([k, n]) => probeTile(k, n, config, false))),
+            probeNovaCloud(false),
+          ]);
+          const history = await loadHistory();
+          const mail = await mailConfig();
+          return send(res, 200, {
+            workspaceId: active ? active.id : null,
+            workspaceName: active ? active.name : null,
+            integrations: tiles.map((tile) => {
+              const cfg = config[tile.kind];
+              const enabled = appEnabledFor(active, user, tile.kind);
+              return {
+                ...tile, enabled,
+                url: user.role === 'admin' ? cfg.url : (cfg.url ? 'configured' : ''),
+                healthPath: cfg.health, launchPath: cfg.launchPath,
+                statusPath: cfg.statusPath, source: cfg.source,
+                history: summarizeHistory(history, tile.kind),
+                nextStep: !cfg.url
+                  ? 'Add the app address in Settings > Integrations setup, then Test connection.'
+                  : tile.status !== 'online'
+                    ? 'Check the app is running and its health path answers, then Test connection.'
+                    : !tile.ssoConfigured
+                      ? 'Online. Add its NovaGate SSO launch path for one-login launch.'
+                      : 'Online with SSO launch. Nothing needed.',
+              };
+            }),
+            platform: [
+              { kind: 'novacloud', name: 'NovaCloud', status: !novaCloud.configured
+                  ? 'not-configured' : novaCloud.reachable ? 'online' : 'offline',
+                detail: !novaCloud.configured ? 'Not linked (set NOVACLOUD_URL).'
+                  : novaCloud.reachable ? `Reachable · ${novaCloud.latencyMs} ms` : 'Linked but not answering.' },
+              { kind: 'novagate', name: 'NovaGate SSO', status: novagate.configured ? 'online' : 'not-configured',
+                detail: novagate.configured ? 'Configured for one-login launch.' : 'Not configured yet.' },
+              { kind: 'mail', name: 'Mail (SMTP)', status: mail.configured ? 'online' : 'not-configured',
+                detail: `Status: ${mail.status.replaceAll('_', ' ')}.` },
+            ],
+          });
+        }
+        const integrationTestMatch = url.pathname.match(
+          /^\/api\/horizon\/admin\/apps\/([a-z]+)\/test$/);
+        if (integrationTestMatch && req.method === 'POST') {
+          if (!adminOnly()) return;
+          const kind = integrationTestMatch[1];
+          const app = SUITE_APPS.find(([k]) => k === kind);
+          if (!app) return send(res, 404, { error: 'Unknown Nova app.' });
+          await readJson(req).catch(() => ({}));
+          const config = await suiteConfig();
+          const tile = await probeTile(kind, app[1], config, true);
+          await activity(user, 'integration', `Tested ${app[1]}`, tile.status);
+          return send(res, 200, { integration: tile });
         }
 
         if (route === 'GET /api/horizon/health-history') {
