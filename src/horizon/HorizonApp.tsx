@@ -103,6 +103,9 @@ export default function HorizonApp() {
   const [sessions, setSessions] = useState<any>(null);
   const [smtpInput, setSmtpInput] = useState<any>({ host: '', port: 587, encryption: 'starttls', username: '', password: '', fromName: 'Nova Horizon', fromEmail: '' });
   const [mailTestTo, setMailTestTo] = useState('');
+  const [discoveryEmail, setDiscoveryEmail] = useState('');
+  const [mailDiscovery, setMailDiscovery] = useState<any>(null);
+  const [discoveryBusy, setDiscoveryBusy] = useState(false);
   const [templateKey, setTemplateKey] = useState('forgot_password');
   const [templateDraft, setTemplateDraft] = useState<any>(null);
   const [templatePreview, setTemplatePreview] = useState<any>(null);
@@ -305,6 +308,24 @@ export default function HorizonApp() {
     return data;
   };
 
+  const discoverMail = async () => {
+    setDiscoveryBusy(true); setMailDiscovery(null); setNotice(null);
+    try {
+      const result = await adminRequest('/api/horizon/admin/mail/discover', 'POST', { email: discoveryEmail.trim() });
+      setMailDiscovery({ ...result, email: discoveryEmail.trim() });
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Mail discovery could not complete.');
+    } finally { setDiscoveryBusy(false); }
+  };
+  const applySmtpCandidate = (candidate: any) => {
+    if (candidate.protocol !== 'smtp' || candidate.authentication === 'oauth-required') return;
+    setSmtpInput((prev: any) => ({
+      ...prev, host: candidate.host, port: candidate.port, encryption: candidate.security === 'tls' ? 'ssl' : 'starttls',
+      username: mailDiscovery.email, fromEmail: mailDiscovery.email, password: '',
+    }));
+    setNotice('Suggested SMTP settings copied. Confirm the server and enter an appropriate password before saving; nothing has been saved or connected.');
+    setMailDiscovery(null);
+  };
   const reloadAdminConfig = async () => {
     const res = await fetch('/api/horizon/admin/config');
     if (res.ok) {
@@ -662,6 +683,30 @@ export default function HorizonApp() {
                     before saving — they are not guessed here. The password is
                     write-only: encrypted at rest, never shown again.
                   </p>
+                  <h3>Discover mail settings</h3>
+                  <p className="hz-muted">Enter an email address to look up secure DNS service records or known provider settings. Discovery does not connect, authenticate, or send mail.</p>
+                  <label className="hz-field">
+                    <span>Mailbox email</span>
+                    <input type="email" value={discoveryEmail} autoComplete="off" disabled={discoveryBusy}
+                      onChange={(e) => { setDiscoveryEmail(e.target.value); setMailDiscovery(null); }} placeholder="name@example.com" />
+                  </label>
+                  <button className="hz-primary hz-primary-inline" disabled={discoveryBusy || !discoveryEmail.trim()}
+                    onClick={() => void discoverMail()}>{discoveryBusy ? 'Looking up…' : 'Discover settings'}</button>
+                  {mailDiscovery && <div aria-live="polite">
+                    <p className="hz-muted">{mailDiscovery.candidates.length
+                      ? 'Review these suggestions with your mail administrator. DNS suggestions are not verified connections.'
+                      : 'No secure settings could be established from discovery. Enter settings manually.'}</p>
+                    {mailDiscovery.candidates.map((candidate: any) => <div key={`${candidate.protocol}:${candidate.security}:${candidate.host}:${candidate.port}`}>
+                      <strong>{candidate.protocol.toUpperCase()} · {candidate.host}:{candidate.port} · {candidate.security === 'tls' ? 'TLS' : 'STARTTLS'}</strong>
+                      <p className="hz-muted">{candidate.source === 'dns-srv' ? 'DNS SRV record' : 'Documented provider settings'}.
+                        {candidate.authentication === 'oauth-required' ? ' OAuth required; this mail client does not implement OAuth.' :
+                          candidate.authentication === 'oauth-or-provider-app-password' ? ' Use a provider-issued app password if available; never your regular account password.' : ' Confirm the authentication method with your provider.'}
+                        {candidate.protocol === 'imap' ? ' Reference only: Horizon sends notifications and does not read mailboxes.' : ''}
+                      </p>
+                      {candidate.protocol === 'smtp' && candidate.authentication !== 'oauth-required' &&
+                        <button className="hz-primary hz-primary-inline" onClick={() => applySmtpCandidate(candidate)}>Use SMTP settings</button>}
+                    </div>)}
+                  </div>}
                   {([
                     ['host', 'SMTP host', 'e.g. mail.example.com — confirm with your provider'],
                     ['port', 'SMTP port', '587 STARTTLS, 465 SSL, 25 none'],
@@ -673,22 +718,22 @@ export default function HorizonApp() {
                       <span>{label}</span>
                       <input value={smtpInput[field] ?? ''} placeholder={placeholder} autoComplete="off"
                         inputMode={field === 'port' ? 'numeric' : undefined}
-                        onChange={(e) => setSmtpInput((prev: any) => ({ ...prev, [field]: field === 'port' ? Number(e.target.value) : e.target.value }))} />
+                        onChange={(e) => setSmtpInput((prev: any) => ({ ...prev, [field]: field === 'port' ? Number(e.target.value) : e.target.value, ...(['host', 'port', 'username'].includes(field) ? { password: '' } : {}) }))} />
                     </label>
                   ))}
                   <label className="hz-field">
                     <span>Encryption</span>
                     <select value={smtpInput.encryption}
-                      onChange={(e) => setSmtpInput((prev: any) => ({ ...prev, encryption: e.target.value }))}>
+                      onChange={(e) => setSmtpInput((prev: any) => ({ ...prev, encryption: e.target.value, password: '' }))}>
                       <option value="starttls">STARTTLS (usually port 587)</option>
                       <option value="ssl">SSL / implicit TLS (usually port 465)</option>
                       <option value="none">None (plain, usually port 25)</option>
                     </select>
                   </label>
                   <label className="hz-field">
-                    <span>SMTP password {adminConfig.mail?.passwordSet ? '(saved — leave blank to keep)' : ''}</span>
+                    <span>SMTP password {adminConfig.mail?.passwordSet ? '(saved — retained only if server, port, encryption and username are unchanged)' : ''}</span>
                     <input type="password" value={smtpInput.password} autoComplete="new-password"
-                      placeholder={adminConfig.mail?.passwordSet ? '•••••••• (saved)' : 'Enter mailbox password'}
+                      placeholder={adminConfig.mail?.passwordSet ? 'Enter password if connection settings changed' : 'Enter mailbox password'}
                       onChange={(e) => setSmtpInput((prev: any) => ({ ...prev, password: e.target.value }))} />
                   </label>
                   <label className="hz-field">
