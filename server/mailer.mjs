@@ -146,7 +146,8 @@ export async function sendMail(config, { to, subject, text, html }, options = {}
     let ehlo = await command('EHLO nova-horizon');
     if (ehlo.code >= 400) ehlo = await command('HELO nova-horizon');
     expect(ehlo, [250], 'EHLO');
-    if (!config.secure && config.starttls && /\bSTARTTLS\b/i.test(ehlo.text)) {
+    if (!config.secure && config.starttls) {
+      if (!/\bSTARTTLS\b/i.test(ehlo.text)) throw new Error('SMTP server did not advertise required STARTTLS; no credentials or email were sent.');
       expect(await command('STARTTLS'), [220], 'STARTTLS');
       socket.removeListener('data', onData);
       buffer = '';
