@@ -27,3 +27,18 @@ test('bootstrap paste line unchanged', () => {
   assert.match(read('bootstrap.sh'),
     /raw\.githubusercontent\.com\/Ceyeberkepp\/novahorizon\/main\/install\.sh/);
 });
+
+test('app cards cannot be stretched by the Needs attention panel', () => {
+  const css = read('src/horizon/horizon.css');
+  const app = read('src/horizon/HorizonApp.tsx');
+  // Cards and right panels are separate columns, never shared grid rows.
+  assert.match(app, /hz-home-layout/);
+  assert.match(app, /hz-panels/);
+  assert.match(app, /hz-attention-list/);
+  assert.doesNotMatch(css, /grid-auto-rows:\s*1fr/);
+  assert.doesNotMatch(css, /\.hz-panel-(attention|health|infra)\s*\{[^}]*grid-(column|row)/);
+  // Every card is the same fixed size; the attention list scrolls itself.
+  assert.match(css, /grid-auto-rows:\s*144px/);
+  assert.match(css, /\.hz-tile\s*\{[^}]*height:\s*144px/);
+  assert.match(css, /\.hz-attention-list\s*\{[^}]*overflow-y:\s*auto/);
+});
