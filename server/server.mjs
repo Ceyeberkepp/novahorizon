@@ -17,10 +17,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createStore, newId } from './store.mjs';
 import { mailConfigFromEnv, sendMail } from './mailer.mjs';
+import { discoverableMailDomain, discoverMailSettings } from './mail-discovery.mjs';
 import {
   DEFAULT_TEMPLATES, SAMPLE_VARS, SMTP_SETTING_KEY, TEMPLATES_SETTING_KEY,
   decryptSecret, effectiveTemplates, encryptSecret, isEmail, renderTemplate,
-  smtpStatus, validateSmtpInput, validateTemplateInput,
+  smtpStatus, validateSmtpInput, validateTemplateInput, canReuseSmtpPassword,
 } from './email.mjs';
 import {
   HISTORY_SETTING_KEY, alertPayload, appendHistory, createMonitor,
@@ -137,6 +138,7 @@ export async function createHorizonServer(options = {}) {
   const fetchImpl = options.fetchImpl || fetch;
   const loginAttempts = new Map(); // ip+login -> {count, until}
   const envMail = mailConfigFromEnv(env);
+  let mailDiscoveryBusy = false;
   const isHttps = (req) => Boolean(req.socket?.encrypted)
     || String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https';
   const publicBase = (req) => envMail.publicUrl
@@ -1141,6 +1143,22 @@ export async function createHorizonServer(options = {}) {
           });
         }
 
+        if (route === 'POST /api/horizon/admin/mail/discover') {
+          if (!adminOnly()) return;
+          const input = await readJson(req);
+          if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => key !== 'email')) {
+            return send(res, 400, { error: 'Discovery accepts only an email address.' });
+          }
+          try { discoverableMailDomain(input.email); }
+          catch (error) { return send(res, 400, { error: error.message }); }
+          if (mailDiscoveryBusy) return send(res, 429, { error: 'A mail discovery is already running. Try again shortly.' });
+          mailDiscoveryBusy = true;
+          try {
+            const result = await discoverMailSettings(input.email, { resolveSrv: options.mailResolveSrv });
+            return send(res, 200, result, { 'cache-control': 'no-store' });
+          } finally { mailDiscoveryBusy = false; }
+        }
+
         if (route === 'PUT /api/horizon/admin/mail') {
           if (!adminOnly()) return;
           const input = await readJson(req);
@@ -1148,9 +1166,10 @@ export async function createHorizonServer(options = {}) {
           if (error) return send(res, 400, { error });
           const saved = (await store.getSetting(SMTP_SETTING_KEY)) || {};
           // Password is write-only: a non-empty value replaces it,
-          // empty keeps the saved one, clearPassword removes it.
+          // empty keeps the saved one only for exactly the same connection
+          // identity; changing endpoint/account never reuses a stored secret.
           // It is encrypted at rest and never returned or logged.
-          let passwordEncrypted = saved.passwordEncrypted || null;
+          let passwordEncrypted = canReuseSmtpPassword(saved, value) ? saved.passwordEncrypted || null : null;
           if (input.clearPassword) passwordEncrypted = null;
           else if (typeof input.password === 'string' && input.password) {
             passwordEncrypted = encryptSecret(input.password, secret);
