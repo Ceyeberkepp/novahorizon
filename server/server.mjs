@@ -19,7 +19,7 @@ import { createStore, newId } from './store.mjs';
 import { mailConfigFromEnv, sendMail } from './mailer.mjs';
 import {
   DEFAULT_TEMPLATES, SAMPLE_VARS, SMTP_SETTING_KEY, TEMPLATES_SETTING_KEY,
-  decryptSecret, effectiveTemplates, encryptSecret, isEmail, renderTemplate,
+  decryptSecret, discoverMail, effectiveTemplates, encryptSecret, isEmail, renderTemplate,
   smtpStatus, validateSmtpInput, validateTemplateInput,
 } from './email.mjs';
 import {
@@ -27,7 +27,7 @@ import {
   historyEntry, signWebhookBody, summarizeHistory,
 } from './monitor.mjs';
 
-export const VERSION = '0.9.0';
+export const VERSION = '0.9.1';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -1165,6 +1165,16 @@ export async function createHorizonServer(options = {}) {
           await activity(user, 'setup', 'SMTP settings saved',
             record.host ? `${record.host}:${record.port} (${record.encryption}) as ${record.fromEmail || '(no from address)'}` : '(cleared)');
           return send(res, 200, { ok: true, mail: smtpStatus(record, 'settings') });
+        }
+
+        if (route === 'POST /api/horizon/admin/mail/discover') {
+          if (!adminOnly()) return;
+          const { email } = await readJson(req);
+          const result = await discoverMail(email,
+            options.mailDiscover ? options.mailDiscover : {});
+          if (result.error) return send(res, 400, result);
+          await activity(user, 'setup', 'Mail settings discovery', result.domain);
+          return send(res, 200, { ok: true, ...result });
         }
 
         if (route === 'POST /api/horizon/admin/mail/test') {

@@ -230,3 +230,169 @@ export const SAMPLE_VARS = {
   appUrl: 'https://example.com/', expiresIn: '1 hour',
   title: 'Example app is offline', detail: 'Status changed online -> offline (sample preview).',
 };
+
+// --- Smart mail auto-discovery ---------------------------------------
+// Enter an email address; we look up (in order) Mozilla ISPDB
+// autoconfig, domain autoconfig/autodiscover endpoints, DNS SRV
+// (_submission/_imaps/_imap/_pop3s/_pop3), MX records, and well-known
+// provider presets. Every candidate is labelled honestly:
+//   discovered       — the domain/provider published it (autoconfig/SRV)
+//   provider-preset  — known settings for a well-known provider domain
+//   guessed          — inferred from MX/hostname patterns, must confirm
+// Nothing is applied or saved until the admin clicks Apply, enters the
+// password themselves, saves, and a test send verifies it.
+const WELL_KNOWN = {
+  'gmail.com': { provider: 'Google Gmail', smtp: ['smtp.gmail.com', 587, 'starttls'], imap: ['imap.gmail.com', 993, 'ssl'], pop3: ['pop.gmail.com', 995, 'ssl'] },
+  'googlemail.com': { provider: 'Google Gmail', smtp: ['smtp.gmail.com', 587, 'starttls'], imap: ['imap.gmail.com', 993, 'ssl'], pop3: ['pop.gmail.com', 995, 'ssl'] },
+  'outlook.com': { provider: 'Microsoft Outlook', smtp: ['smtp.office365.com', 587, 'starttls'], imap: ['outlook.office365.com', 993, 'ssl'], pop3: ['outlook.office365.com', 995, 'ssl'] },
+  'hotmail.com': { provider: 'Microsoft Outlook', smtp: ['smtp.office365.com', 587, 'starttls'], imap: ['outlook.office365.com', 993, 'ssl'], pop3: ['outlook.office365.com', 995, 'ssl'] },
+  'live.com': { provider: 'Microsoft Outlook', smtp: ['smtp.office365.com', 587, 'starttls'], imap: ['outlook.office365.com', 993, 'ssl'], pop3: ['outlook.office365.com', 995, 'ssl'] },
+  'yahoo.com': { provider: 'Yahoo Mail', smtp: ['smtp.mail.yahoo.com', 465, 'ssl'], imap: ['imap.mail.yahoo.com', 993, 'ssl'], pop3: ['pop.mail.yahoo.com', 995, 'ssl'] },
+  'icloud.com': { provider: 'Apple iCloud Mail', smtp: ['smtp.mail.me.com', 587, 'starttls'], imap: ['imap.mail.me.com', 993, 'ssl'], pop3: null },
+  'me.com': { provider: 'Apple iCloud Mail', smtp: ['smtp.mail.me.com', 587, 'starttls'], imap: ['imap.mail.me.com', 993, 'ssl'], pop3: null },
+  'zoho.com': { provider: 'Zoho Mail', smtp: ['smtp.zoho.com', 465, 'ssl'], imap: ['imap.zoho.com', 993, 'ssl'], pop3: ['pop.zoho.com', 995, 'ssl'] },
+  'aol.com': { provider: 'AOL Mail', smtp: ['smtp.aol.com', 465, 'ssl'], imap: ['imap.aol.com', 993, 'ssl'], pop3: ['pop.aol.com', 995, 'ssl'] },
+};
+// MX hostname patterns that identify a hosted provider for custom domains.
+const MX_PROVIDERS = [
+  [/google\.com$|googlemail\.com$/, 'Google Workspace', ['smtp.gmail.com', 587, 'starttls'], ['imap.gmail.com', 993, 'ssl']],
+  [/outlook\.com$|protection\.outlook\.com$/, 'Microsoft 365', ['smtp.office365.com', 587, 'starttls'], ['outlook.office365.com', 993, 'ssl']],
+  [/zoho\.(com|eu|in)$/, 'Zoho Mail', ['smtp.zoho.com', 465, 'ssl'], ['imap.zoho.com', 993, 'ssl']],
+  [/yahoodns\.net$/, 'Yahoo Mail', ['smtp.mail.yahoo.com', 465, 'ssl'], ['imap.mail.yahoo.com', 993, 'ssl']],
+  [/icloud\.com$|me\.com$/, 'Apple iCloud Mail', ['smtp.mail.me.com', 587, 'starttls'], ['imap.mail.me.com', 993, 'ssl']],
+  [/protonmail\.ch$/, 'Proton Mail (Bridge required for SMTP/IMAP)', null, null],
+];
+
+const encFromSocket = (socketType, port) => {
+  const s = String(socketType || '').toUpperCase();
+  if (s === 'SSL') return 'ssl';
+  if (s === 'STARTTLS') return 'starttls';
+  if (s === 'PLAIN') return 'none';
+  return [465, 993, 995].includes(Number(port)) ? 'ssl' : 'starttls';
+};
+
+export function parseAutoconfigXml(xml, email) {
+  const candidates = [];
+  const blocks = String(xml || '').match(/<(incomingServer|outgoingServer)\b[\s\S]*?<\/\1>/gi) || [];
+  for (const block of blocks) {
+    const type = (block.match(/type="([^"]+)"/i) || [])[1]?.toLowerCase();
+    const protocol = type === 'smtp' ? 'smtp' : type === 'imap' ? 'imap' : type === 'pop3' ? 'pop3' : null;
+    if (!protocol) continue;
+    const get = (tag) => (block.match(new RegExp(`<${tag}>([^<]+)</${tag}>`, 'i')) || [])[1]?.trim();
+    const host = get('hostname'); const port = Number(get('port'));
+    if (!host || !port) continue;
+    const usernameRaw = get('username') || '%EMAILADDRESS%';
+    candidates.push({
+      protocol, host, port,
+      encryption: encFromSocket(get('socketType'), port),
+      username: usernameRaw.replace('%EMAILADDRESS%', email)
+        .replace('%EMAILLOCALPART%', email.split('@')[0]),
+      usernameFormat: usernameRaw,
+      source: 'autoconfig', confidence: 'discovered',
+      detail: 'Published by the provider/domain autoconfig (Mozilla ISPDB format).',
+    });
+  }
+  return candidates;
+}
+
+export async function discoverMail(emailInput, options = {}) {
+  const email = String(emailInput || '').trim().toLowerCase();
+  if (!isEmail(email)) return { error: 'Enter a valid email address to discover mail settings.' };
+  const domain = email.split('@')[1];
+  const fetchImpl = options.fetchImpl || fetch;
+  const dnsImpl = options.dnsImpl || await import('node:dns/promises');
+  const candidates = [];
+  const notes = [];
+  const add = (c) => {
+    if (c && !candidates.some((x) => x.protocol === c.protocol && x.host === c.host && x.port === c.port)) {
+      candidates.push(c);
+    }
+  };
+
+  // 1) Mozilla ISPDB + domain autoconfig/autodiscover endpoints.
+  const autoconfigUrls = [
+    `https://autoconfig.thunderbird.net/v1.1/${domain}`,
+    `https://autoconfig.${domain}/mail/config-v1.1.xml?emailaddress=${encodeURIComponent(email)}`,
+    `https://${domain}/.well-known/autoconfig/mail/config-v1.1.xml?emailaddress=${encodeURIComponent(email)}`,
+    `https://autodiscover.${domain}/autodiscover/autodiscover.xml`,
+  ];
+  for (const url of autoconfigUrls) {
+    try {
+      const res = await fetchImpl(url, { signal: AbortSignal.timeout(5000), redirect: 'follow' });
+      if (!res.ok) continue;
+      const text = (await res.text()).slice(0, 262144);
+      const found = parseAutoconfigXml(text, email);
+      found.forEach(add);
+      if (found.length) { notes.push(`Autoconfig answered at ${new URL(url).hostname}.`); break; }
+    } catch { /* endpoint absent: keep looking, never fake a result */ }
+  }
+
+  // 2) DNS SRV: _submission (SMTP), _imaps/_imap, _pop3s/_pop3.
+  const srvMap = [
+    ['_submission._tcp', 'smtp'], ['_imaps._tcp', 'imap'], ['_imap._tcp', 'imap'],
+    ['_pop3s._tcp', 'pop3'], ['_pop3._tcp', 'pop3'],
+  ];
+  for (const [prefix, protocol] of srvMap) {
+    try {
+      const rows = await dnsImpl.resolveSrv(`${prefix}.${domain}`);
+      for (const row of rows || []) {
+        if (!row.name || row.name === '.') continue;
+        add({
+          protocol, host: row.name.replace(/\.$/, ''), port: row.port,
+          encryption: prefix.includes('submission')
+            ? (row.port === 465 ? 'ssl' : 'starttls')
+            : (prefix.endsWith('s._tcp') || [993, 995].includes(row.port) ? 'ssl' : 'starttls'),
+          username: email, usernameFormat: '%EMAILADDRESS%',
+          source: 'dns-srv', confidence: 'discovered',
+          detail: `Published in DNS SRV ${prefix}.${domain}.`,
+        });
+      }
+    } catch { /* no SRV record */ }
+  }
+
+  // 3) MX records: identify hosted provider, else honest guess.
+  let mx = [];
+  try {
+    mx = (await dnsImpl.resolveMx(domain) || [])
+      .sort((a, b) => a.priority - b.priority)
+      .map((r) => ({ exchange: String(r.exchange).replace(/\.$/, ''), priority: r.priority }));
+  } catch { /* no MX */ }
+  const mxProvider = mx.length
+    ? MX_PROVIDERS.find(([re]) => mx.some((r) => re.test(r.exchange))) : null;
+  if (mxProvider) {
+    const [, provider, smtp, imap] = mxProvider;
+    notes.push(`MX records point to ${provider}.`);
+    if (smtp) add({ protocol: 'smtp', host: smtp[0], port: smtp[1], encryption: smtp[2], username: email, usernameFormat: '%EMAILADDRESS%', source: 'mx-provider', confidence: 'provider-preset', detail: `${provider} submission settings (MX-identified).` });
+    if (imap) add({ protocol: 'imap', host: imap[0], port: imap[1], encryption: imap[2], username: email, usernameFormat: '%EMAILADDRESS%', source: 'mx-provider', confidence: 'provider-preset', detail: `${provider} IMAP settings (MX-identified).` });
+  }
+
+  // 4) Well-known provider domain preset.
+  const known = WELL_KNOWN[domain];
+  if (known) {
+    for (const protocol of ['smtp', 'imap', 'pop3']) {
+      const v = known[protocol];
+      if (v) add({ protocol, host: v[0], port: v[1], encryption: v[2], username: email, usernameFormat: '%EMAILADDRESS%', source: 'well-known-provider', confidence: 'provider-preset', detail: `${known.provider} published settings.` });
+    }
+  }
+
+  // 5) Honest guesses only when nothing better was found for SMTP.
+  if (!candidates.some((c) => c.protocol === 'smtp')) {
+    const guessHost = mx.length ? mx[0].exchange : `mail.${domain}`;
+    add({
+      protocol: 'smtp', host: guessHost, port: 587, encryption: 'starttls',
+      username: email, usernameFormat: '%EMAILADDRESS%',
+      source: mx.length ? 'mx-guess' : 'hostname-guess', confidence: 'guessed',
+      detail: mx.length
+        ? 'Guessed from the MX host — submission often uses a different host/port. Confirm with your provider (for BonoHost, check webmail settings), then test.'
+        : 'Guessed mail.<domain> hostname — confirm with your provider, then test.',
+    });
+    add({
+      protocol: 'imap', host: guessHost, port: 993, encryption: 'ssl',
+      username: email, usernameFormat: '%EMAILADDRESS%',
+      source: 'hostname-guess', confidence: 'guessed',
+      detail: 'Guessed IMAP host — confirm with your provider.',
+    });
+  }
+  if (!mx.length) notes.push('No MX records found for this domain.');
+  return { email, domain, mx, candidates, notes };
+}

@@ -162,3 +162,32 @@ test('GUI SMTP settings: save unverified, test verifies, templates edit/preview/
   out = await call('PUT', '/api/horizon/admin/mail', { host: 'bad host', port: 587, fromEmail: 'x@example.com' }, cookie);
   assert.equal(out.res.status, 400);
 });
+
+test('mail auto-discovery: autoconfig/SRV discovered, MX guess honest, presets labelled', async () => {
+  const { discoverMail, parseAutoconfigXml } = await import('../server/email.mjs');
+  const xml = `<clientConfig><emailProvider>
+    <incomingServer type="imap"><hostname>imap.example.com</hostname><port>993</port><socketType>SSL</socketType><username>%EMAILADDRESS%</username></incomingServer>
+    <outgoingServer type="smtp"><hostname>smtp.example.com</hostname><port>587</port><socketType>STARTTLS</socketType><username>%EMAILLOCALPART%</username></outgoingServer>
+  </emailProvider></clientConfig>`;
+  const parsed = parseAutoconfigXml(xml, 'user@example.com');
+  assert.equal(parsed.find((c) => c.protocol === 'smtp').username, 'user');
+  assert.equal(parsed[0].confidence, 'discovered');
+  const noFetch = async () => ({ ok: false });
+  const srvDns = {
+    resolveSrv: async (name) => name.startsWith('_submission')
+      ? [{ name: 'submit.example.org', port: 587, priority: 0, weight: 0 }] : Promise.reject(new Error('nx')),
+    resolveMx: async () => [{ exchange: 'mx.example.org', priority: 10 }],
+  };
+  let out = await discoverMail('user@example.org', { fetchImpl: noFetch, dnsImpl: srvDns });
+  assert.equal(out.candidates[0].confidence, 'discovered');
+  assert.equal(out.candidates[0].source, 'dns-srv');
+  const mxOnly = { resolveSrv: async () => { throw new Error('nx'); },
+    resolveMx: async () => [{ exchange: 'mail.bonohost.example', priority: 10 }] };
+  out = await discoverMail('contact@cyverax.com', { fetchImpl: noFetch, dnsImpl: mxOnly });
+  assert.equal(out.candidates[0].confidence, 'guessed');
+  assert.match(out.candidates[0].detail, /Confirm with your provider/);
+  out = await discoverMail('a@gmail.com', { fetchImpl: noFetch, dnsImpl: mxOnly });
+  assert.ok(out.candidates.every((c) => c.confidence === 'provider-preset'));
+  out = await discoverMail('not-an-email', { fetchImpl: noFetch, dnsImpl: mxOnly });
+  assert.ok(out.error);
+});

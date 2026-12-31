@@ -106,6 +106,8 @@ export default function HorizonApp() {
   const [templateKey, setTemplateKey] = useState('forgot_password');
   const [templateDraft, setTemplateDraft] = useState<any>(null);
   const [templatePreview, setTemplatePreview] = useState<any>(null);
+  const [discoverEmail, setDiscoverEmail] = useState('');
+  const [discovery, setDiscovery] = useState<any>(null);
 
   const loadHome = useCallback(async () => {
     const res = await fetch('/api/horizon/home');
@@ -346,6 +348,10 @@ export default function HorizonApp() {
         setSmtpInput((prev: any) => ({ ...prev, password: '' }));
         setNotice(`SMTP settings saved. Status: ${String(data.mail?.status || '').replaceAll('_', ' ')}. Send a test email to verify.`);
         await reloadAdminConfig(); await loadHome();
+      } else if (action === 'mail-discover') {
+        const data = await adminRequest('/api/horizon/admin/mail/discover', 'POST', { email: discoverEmail });
+        setDiscovery(data);
+        setNotice('Discovery finished. Review each result — discovered, provider preset, or guessed — then Apply, enter the password yourself, save, and send a test email.');
       } else if (action === 'mail-test') {
         const data = await adminRequest('/api/horizon/admin/mail/test', 'POST', { to: mailTestTo || undefined });
         setNotice(data.message || 'Test email sent.');
@@ -662,6 +668,33 @@ export default function HorizonApp() {
                     before saving — they are not guessed here. The password is
                     write-only: encrypted at rest, never shown again.
                   </p>
+                  <label className="hz-field">
+                    <span>Auto-discover from email address</span>
+                    <input value={discoverEmail} placeholder="e.g. contact@cyverax.com" autoComplete="off"
+                      onChange={(e) => setDiscoverEmail(e.target.value)} />
+                  </label>
+                  <div className="hz-security-actions">
+                    <button className="hz-primary hz-primary-inline"
+                      onClick={() => void adminAction('mail-discover')}>Discover mail settings</button>
+                  </div>
+                  {discovery && (
+                    <div>
+                      {(discovery.notes || []).map((n: string) => <p className="hz-muted" key={n}>{n}</p>)}
+                      {!!discovery.mx?.length && <p className="hz-muted">MX: {discovery.mx.map((r: any) => `${r.exchange} (${r.priority})`).join(', ')}</p>}
+                      {(discovery.candidates || []).map((c: any, i: number) => (
+                        <p className="hz-muted" key={i}>
+                          <strong>{String(c.protocol).toUpperCase()}</strong> {c.host}:{c.port} ({c.encryption})
+                          {' — '}{c.confidence} via {c.source}. {c.detail}{' '}
+                          {c.protocol === 'smtp' && (
+                            <button className="hz-link" onClick={() => {
+                              setSmtpInput((prev: any) => ({ ...prev, host: c.host, port: c.port, encryption: c.encryption, username: c.username, fromEmail: prev.fromEmail || discovery.email }));
+                              setNotice('Discovery result applied to the fields below. Enter the password yourself, save, then send a test email to verify.');
+                            }}>Apply</button>)}
+                        </p>
+                      ))}
+                      <p className="hz-muted">IMAP/POP3 results are shown for reference (NovaMail/client setup); SMTP Apply fills the fields below. Manual fields always remain editable.</p>
+                    </div>
+                  )}
                   {([
                     ['host', 'SMTP host', 'e.g. mail.example.com — confirm with your provider'],
                     ['port', 'SMTP port', '587 STARTTLS, 465 SSL, 25 none'],
