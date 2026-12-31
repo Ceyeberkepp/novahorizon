@@ -22,7 +22,7 @@ import {
   historyEntry, signWebhookBody, summarizeHistory,
 } from './monitor.mjs';
 
-export const VERSION = '0.8.0';
+export const VERSION = '0.8.1';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {

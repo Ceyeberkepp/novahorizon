@@ -839,7 +839,8 @@ export default function HorizonApp() {
             {notice && <p className="hz-notice" role="status">{notice}</p>}
 
             {tab === 'apps' && (
-              <section className="hz-grid" aria-label="Apps">
+              <section className="hz-home-layout" aria-label="Apps">
+               <div className="hz-grid">
                 {visibleTiles.map((tile) => {
                   const Icon = TILE_ICONS[tile.kind] || LayoutGrid;
                   return (
@@ -863,14 +864,16 @@ export default function HorizonApp() {
                 {visibleTiles.length === 0 && (
                   <p className="hz-muted">No apps match “{search}”.</p>
                 )}
+               </div>
 
+               <div className="hz-panels">
                 <aside className="hz-panel hz-panel-attention">
                   <div className="hz-panel-head">
                     <h2>Needs attention</h2>
                   </div>
                   {home.needsAttention.length === 0
                     ? <p className="hz-muted">Nothing needs attention right now.</p>
-                    : home.needsAttention.map((item, i) => (
+                    : <div className="hz-attention-list">{home.needsAttention.map((item, i) => (
                       <div key={i} className="hz-attention-item">
                         <span className={`hz-attention-dot hz-attention-${item.severity}`} aria-hidden="true" />
                         <span>
@@ -878,7 +881,7 @@ export default function HorizonApp() {
                           <span className="hz-muted">{item.detail}</span>
                         </span>
                       </div>
-                    ))}
+                    ))}</div>}
                 </aside>
 
                 <aside className="hz-panel hz-panel-health">
@@ -906,6 +909,7 @@ export default function HorizonApp() {
                     </p>
                   )}
                 </aside>
+               </div>
               </section>
             )}
 
