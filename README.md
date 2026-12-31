@@ -32,7 +32,7 @@ published for the installer version — otherwise it downloads the GitHub
 source archive, verifies its `package.json` version matches the
 installer exactly, and uses the committed prebuilt frontend in
 `release-dist/` (no frontend build on the target either way; source
-mode installs production dependencies only), installs Node.js 22 if no Node 20+ is present, sets up its
+mode always installs production dependencies fresh with `npm ci` in a staging directory — never reusing a previous version's `node_modules` — verifies the staged server imports its dependencies and that an existing PostgreSQL answers a timed `SELECT 1` before touching the running install, snapshots the previous code to `.rollback-prev/`, and rolls back to it if the new version does not answer its health check; data is never deleted), installs Node.js 22 if no Node 20+ is present, sets up its
 own loopback PostgreSQL cluster tuned small (64MB shared_buffers, 20
 connections; honest labeled JSON fallback if PostgreSQL cannot be
 installed), generates its own secrets and a self-signed HTTPS
