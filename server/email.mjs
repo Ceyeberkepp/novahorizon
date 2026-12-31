@@ -69,6 +69,15 @@ export function validateSmtpInput(input = {}) {
   return { value: { host, port, encryption, username, fromName, fromEmail } };
 }
 
+/** Saved SMTP passwords are scoped to one transport endpoint and account. */
+export function canReuseSmtpPassword(saved, next) {
+  return Boolean(saved?.host && next?.host &&
+    saved.host.toLowerCase() === next.host.toLowerCase() &&
+    Number(saved.port) === Number(next.port) &&
+    saved.encryption === next.encryption &&
+    saved.username === next.username);
+}
+
 /**
  * Honest status from a stored settings record (or null).
  * record: {host,port,encryption,username,fromName,fromEmail,
