@@ -17,7 +17,7 @@
 # PostgreSQL tuned small (64 MB shared buffers, 20 connections).
 set -eu
 
-VERSION="0.9.0"
+VERSION="0.9.1"
 REPO="Ceyeberkepp/novahorizon"
 APP_DIR="${HORIZON_HOME:-/opt/nova-horizon}"
 WANTED_PORT="${PORT:-3000}"

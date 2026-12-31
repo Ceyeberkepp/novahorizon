@@ -84,7 +84,7 @@ See `.env.example`. Highlights:
   bypasses). Unconfigured tiles say "not configured" — no fake online
   states. Optional per app: `HORIZON_APP_<APP>_LAUNCH_PATH` (e.g.
   `/auth/novagate`) + `HORIZON_APP_<APP>_SSO=1` for SSO launch.
-- Mail sending (v0.9): configure SMTP in **Settings > Mail** — host,
+- Mail sending (v0.9.1): configure SMTP in **Settings > Mail** — host,
   port, encryption (STARTTLS/SSL/none), username, write-only password
   (encrypted at rest with the instance secret, never returned by the
   API or logged), from name/address — then **Send test email**.
@@ -102,6 +102,13 @@ See `.env.example`. Highlights:
   all send through these templates. Unconfigured, Horizon says so
   plainly, accounts keep working, and admins issue reset links.
   `HORIZON_PUBLIC_URL` sets the link/logo base.
+  **Auto-discovery**: enter an email address in Settings > Mail and
+  Horizon checks Mozilla ISPDB autoconfig, domain autoconfig/
+  autodiscover, DNS SRV (`_submission`/`_imaps`/`_imap`/`_pop3s`/
+  `_pop3`), MX provider patterns, and well-known provider presets,
+  labelling each candidate discovered / provider-preset / guessed.
+  Apply fills the SMTP fields; the password is still entered by the
+  admin, and only a test send verifies. Manual fields remain.
 - Health monitoring (v0.8): every real probe — dashboard loads and a
   background monitor (`HORIZON_MONITOR_INTERVAL_SECONDS`, default 300,
   minimum 30, `0` disables the background monitor) — is recorded
