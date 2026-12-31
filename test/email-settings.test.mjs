@@ -5,9 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
-  decryptSecret, effectiveTemplates, encryptSecret, renderTemplate, smtpStatus,
+  decryptSecret, effectiveTemplates, encryptSecret, renderTemplate, smtpStatus, canReuseSmtpPassword,
 } from '../server/email.mjs';
 import { createHorizonServer } from '../server/server.mjs';
+import { discoverMailSettings } from '../server/mail-discovery.mjs';
 import { JsonStore } from '../server/store.mjs';
 
 function fakeSmtp() {
@@ -73,6 +74,27 @@ test('templates render branded HTML, escape variables, reset shape', () => {
   assert.equal(custom.alert.footer, 'My footer');
 });
 
+test('mail discovery proposes TLS settings only and password reuse is scoped', async () => {
+  const queries = [];
+  const result = await discoverMailSettings('private@example.com', { resolveSrv: async name => {
+    queries.push(name);
+    return name.startsWith('_submissions') ? [{name:'mail.example.com.',port:465,priority:0,weight:0}] : [];
+  } });
+  assert.equal(result.credentialsSent, false);
+  assert.equal(result.connected, false);
+  assert.equal(result.candidates[0].host, 'mail.example.com');
+  assert.equal(result.candidates[0].security, 'tls');
+  assert.equal(queries.length, 4);
+  assert.ok(queries.every(name => name.endsWith('.example.com') && !name.includes('private')));
+  const saved = {host:'mail.example.com',port:465,encryption:'ssl',username:'private@example.com'};
+  assert.equal(canReuseSmtpPassword(saved,{...saved}), true);
+  for (const changed of [{host:'new.example.com'},{port:587},{encryption:'starttls'},{username:'other@example.com'}]) {
+    assert.equal(canReuseSmtpPassword(saved,{...saved,...changed}), false);
+  }
+  const oauth = await discoverMailSettings('test@outlook.com');
+  assert.ok(oauth.candidates.every(entry => entry.authentication==='oauth-required'));
+});
+
 test('GUI SMTP settings: save unverified, test verifies, templates edit/preview/test/reset', async (t) => {
   const fake = fakeSmtp();
   const smtpPort = await new Promise((r) => fake.server.listen(0, '127.0.0.1', () => r(fake.server.address().port)));
@@ -113,6 +135,17 @@ test('GUI SMTP settings: save unverified, test verifies, templates edit/preview/
   assert.equal(out.res.status, 200);
   assert.equal(out.data.configured, false);
   assert.match(out.data.message, /account still works/);
+
+  // Discovery is admin-only, read-only and never submits the supplied password.
+  out = await call('POST', '/api/horizon/admin/mail/discover', { email: 'user@gmail.com' }, memberCookie);
+  assert.equal(out.res.status, 403);
+  out = await call('POST', '/api/horizon/admin/mail/discover', { email: 'user@gmail.com', password: 'not-accepted' }, cookie);
+  assert.equal(out.res.status, 400);
+  out = await call('POST', '/api/horizon/admin/mail/discover', { email: 'user@gmail.com' }, cookie);
+  assert.equal(out.res.status, 200);
+  assert.equal(out.data.credentialsSent, false);
+  assert.equal(out.data.candidates.find(c => c.protocol === 'smtp').host, 'smtp.gmail.com');
+  assert.equal(await store.getSetting('smtpSettings'), null);
 
   // Save settings: configured_unverified, password never returned/stored plain.
   out = await call('PUT', '/api/horizon/admin/mail', {
@@ -157,6 +190,13 @@ test('GUI SMTP settings: save unverified, test verifies, templates edit/preview/
   assert.equal(out.res.status, 201);
   assert.equal(out.data.inviteEmail.sent, true);
   assert.match(fake.received.at(-1), /added to Nova Horizon/);
+
+  // Changing the endpoint without an explicit password cannot retain the old secret.
+  out = await call('PUT', '/api/horizon/admin/mail', {host:'mail.example.com', port:465, encryption:'ssl',
+    username:'contact@cyverax.com', fromEmail:'contact@cyverax.com'}, cookie);
+  assert.equal(out.res.status, 200);
+  assert.equal(out.data.mail.passwordSet, false);
+  assert.equal((await store.getSetting('smtpSettings')).passwordEncrypted, null);
 
   // Bad settings rejected; member cannot save SMTP.
   out = await call('PUT', '/api/horizon/admin/mail', { host: 'bad host', port: 587, fromEmail: 'x@example.com' }, cookie);
