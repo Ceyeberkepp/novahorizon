@@ -1,8 +1,8 @@
 // Nova Horizon outbound mail: a real SMTP submission client used for
-// password-reset and email-verification links (point it at NovaMail
-// submission, or any SMTP server). Configured by environment only —
-// the password is never stored in Settings and never returned to the
-// browser. Unconfigured is honest: callers say so plainly instead of
+// password-reset, email-verification, invite, alert, and test mail.
+// Configured in Settings > Mail (see email.mjs; password encrypted at
+// rest, write-only) with HORIZON_SMTP_* environment as bootstrap
+// fallback. Unconfigured is honest: callers say so plainly instead of
 // pretending a link was sent.
 import net from 'node:net';
 import tls from 'node:tls';
@@ -16,9 +16,11 @@ export function mailConfigFromEnv(env = process.env) {
   const starttls = env.HORIZON_SMTP_STARTTLS !== '0' && env.HORIZON_SMTP_STARTTLS !== 'false';
   const user = String(env.HORIZON_SMTP_USER || '');
   const pass = String(env.HORIZON_SMTP_PASS || '');
+  const fromName = String(env.HORIZON_SMTP_FROM_NAME || '').trim();
   const configured = Boolean(host && from && Number.isFinite(port) && port > 0);
   return {
-    configured, host, port, secure, starttls, user, pass, from,
+    configured, host, port, secure, starttls, user, pass, from, fromName,
+    encryption: secure ? 'ssl' : starttls ? 'starttls' : 'none',
     publicUrl: String(env.HORIZON_PUBLIC_URL || '').trim().replace(/\/$/, ''),
   };
 }
@@ -37,24 +39,44 @@ export function mailStatus(env = process.env) {
     publicUrlConfigured: Boolean(config.publicUrl),
     detail: config.configured
       ? 'Password-reset and email-verification links are sent through this SMTP server (NovaMail submission works).'
-      : 'Set HORIZON_SMTP_HOST, HORIZON_SMTP_FROM (and HORIZON_SMTP_USER/PASS if the server requires AUTH) and restart; until then reset links are issued by an administrator.',
+      : 'Configure SMTP in Settings > Mail (or set HORIZON_SMTP_HOST/HORIZON_SMTP_FROM); until then reset links are issued by an administrator.',
   };
 }
 
 const cleanHeader = (value) => String(value || '').replace(/[\r\n]+/g, ' ').trim();
 
-export function buildMessage({ from, to, subject, text }) {
-  const body = String(text || '').replace(/\r\n|\r|\n/g, '\r\n');
-  return [
-    `From: ${cleanHeader(from)}`,
+export function buildMessage({ from, fromName, to, subject, text, html }) {
+  const fromHeader = fromName
+    ? `"${cleanHeader(fromName).replace(/"/g, '')}" <${cleanHeader(from)}>`
+    : cleanHeader(from);
+  const headers = [
+    `From: ${fromHeader}`,
     `To: ${cleanHeader(to)}`,
     `Subject: ${cleanHeader(subject)}`,
     `Date: ${new Date().toUTCString()}`,
     `Message-ID: <${Date.now()}.${Math.random().toString(36).slice(2)}@nova-horizon>`,
     'MIME-Version: 1.0',
+  ];
+  const plain = String(text || '').replace(/\r\n|\r|\n/g, '\r\n');
+  if (!html) {
+    return [...headers, 'Content-Type: text/plain; charset=utf-8', '',
+      plain.endsWith('\r\n') ? plain.slice(0, -2) : plain].join('\r\n');
+  }
+  const boundary = `----=_horizon_${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
+  const rich = String(html).replace(/\r\n|\r|\n/g, '\r\n');
+  return [
+    ...headers,
+    `Content-Type: multipart/alternative; boundary="${boundary}"`,
+    '',
+    `--${boundary}`,
     'Content-Type: text/plain; charset=utf-8',
     '',
-    body.endsWith('\r\n') ? body.slice(0, -2) : body,
+    plain,
+    `--${boundary}`,
+    'Content-Type: text/html; charset=utf-8',
+    '',
+    rich,
+    `--${boundary}--`,
   ].join('\r\n');
 }
 
@@ -67,7 +89,7 @@ function dotStuff(text) {
  * rejects with the server's reply on failure — never a fake "sent".
  * options.connect is injectable for tests (fake SMTP server).
  */
-export async function sendMail(config, { to, subject, text }, options = {}) {
+export async function sendMail(config, { to, subject, text, html }, options = {}) {
   if (!config.configured) throw new Error('SMTP is not configured on this Horizon instance');
   const timeoutMs = options.timeoutMs || 15000;
   const connect = options.connect || ((host, port, secure) => (secure
@@ -151,7 +173,7 @@ export async function sendMail(config, { to, subject, text }, options = {}) {
     expect(await command(`MAIL FROM:<${cleanHeader(config.from)}>`), [250], 'MAIL FROM');
     expect(await command(`RCPT TO:<${cleanHeader(to)}>`), [250, 251], 'RCPT TO');
     expect(await command('DATA'), [354], 'DATA');
-    socket.write(`${dotStuff(buildMessage({ from: config.from, to, subject, text }))}\r\n.\r\n`);
+    socket.write(`${dotStuff(buildMessage({ from: config.from, fromName: config.fromName, to, subject, text, html }))}\r\n.\r\n`);
     expect(await readReply(), [250], 'message');
     await command('QUIT').catch(() => undefined);
     socket.end();

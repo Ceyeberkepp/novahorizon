@@ -101,6 +101,11 @@ export default function HorizonApp() {
   const [personPassword, setPersonPassword] = useState('');
   const [resetLink, setResetLink] = useState('');
   const [sessions, setSessions] = useState<any>(null);
+  const [smtpInput, setSmtpInput] = useState<any>({ host: '', port: 587, encryption: 'starttls', username: '', password: '', fromName: 'Nova Horizon', fromEmail: '' });
+  const [mailTestTo, setMailTestTo] = useState('');
+  const [templateKey, setTemplateKey] = useState('forgot_password');
+  const [templateDraft, setTemplateDraft] = useState<any>(null);
+  const [templatePreview, setTemplatePreview] = useState<any>(null);
 
   const loadHome = useCallback(async () => {
     const res = await fetch('/api/horizon/home');
@@ -148,6 +153,7 @@ export default function HorizonApp() {
         if (!r.ok) { setAdminConfig(null); return; }
         const cfg = await r.json();
         setAdminConfig(cfg);
+        if (cfg.mail) setSmtpInput({ host: cfg.mail.host || '', port: cfg.mail.port || 587, encryption: cfg.mail.encryption || 'starttls', username: cfg.mail.username || '', password: '', fromName: cfg.mail.fromName || 'Nova Horizon', fromEmail: cfg.mail.fromEmail || '' });
         setWorkspaceInput(cfg.workspaceName || '');
         setAppInputs(Object.fromEntries((cfg.apps || []).map((a: any) => [
           a.kind, {
@@ -301,8 +307,14 @@ export default function HorizonApp() {
 
   const reloadAdminConfig = async () => {
     const res = await fetch('/api/horizon/admin/config');
-    if (res.ok) setAdminConfig(await res.json());
+    if (res.ok) {
+      const cfg = await res.json();
+      setAdminConfig(cfg);
+      if (cfg.mail) setSmtpInput((prev: any) => ({ ...prev, host: cfg.mail.host || '', port: cfg.mail.port || 587, encryption: cfg.mail.encryption || 'starttls', username: cfg.mail.username || '', password: '', fromName: cfg.mail.fromName || 'Nova Horizon', fromEmail: cfg.mail.fromEmail || '' }));
+    }
   };
+  const currentTemplate = (adminConfig?.emailTemplates || []).find((t: any) => t.key === templateKey);
+  const draft = templateDraft?.key === templateKey ? templateDraft : currentTemplate;
 
   const adminAction = async (action: string, target?: any) => {
     setNotice(null);
@@ -329,9 +341,30 @@ export default function HorizonApp() {
           `/api/horizon/admin/users/${target.id}/reset-link`, 'POST', {});
         setResetLink(`${window.location.origin}${data.resetPath}`);
         setNotice(`Reset link for ${target.email} (expires in 24 hours, shown once):`);
+      } else if (action === 'mail-save') {
+        const data = await adminRequest('/api/horizon/admin/mail', 'PUT', smtpInput);
+        setSmtpInput((prev: any) => ({ ...prev, password: '' }));
+        setNotice(`SMTP settings saved. Status: ${String(data.mail?.status || '').replaceAll('_', ' ')}. Send a test email to verify.`);
+        await reloadAdminConfig(); await loadHome();
       } else if (action === 'mail-test') {
-        const data = await adminRequest('/api/horizon/admin/mail/test', 'POST', {});
+        const data = await adminRequest('/api/horizon/admin/mail/test', 'POST', { to: mailTestTo || undefined });
         setNotice(data.message || 'Test email sent.');
+        await reloadAdminConfig();
+      } else if (action === 'template-save' && draft) {
+        await adminRequest(`/api/horizon/admin/mail/templates/${templateKey}`, 'PUT', draft);
+        setTemplateDraft(null); setNotice('Email template saved.');
+        await reloadAdminConfig();
+      } else if (action === 'template-reset') {
+        await adminRequest(`/api/horizon/admin/mail/templates/${templateKey}/reset`, 'POST', {});
+        setTemplateDraft(null); setTemplatePreview(null); setNotice('Email template reset to default.');
+        await reloadAdminConfig();
+      } else if (action === 'template-preview' && draft) {
+        const data = await adminRequest(`/api/horizon/admin/mail/templates/${templateKey}/preview`, 'POST', draft);
+        setTemplatePreview(data); setNotice('Preview uses sample values only.');
+      } else if (action === 'template-test') {
+        const data = await adminRequest(`/api/horizon/admin/mail/templates/${templateKey}/test`, 'POST', { to: mailTestTo || undefined });
+        setNotice(data.message || 'Template test email sent.');
+        await reloadAdminConfig();
       } else if (action === 'toggle-disabled' && target) {
         await adminRequest(`/api/horizon/admin/users/${target.id}/disabled`, 'POST',
           { disabled: !target.disabled });
@@ -617,27 +650,101 @@ export default function HorizonApp() {
                   </div>
                 </div>
                 <div className="hz-panel">
-                  <h2><Mail size={17} /> Mail</h2>
-                  {adminConfig.mail?.configured ? (
+                  <h2><Mail size={17} /> Mail (SMTP)</h2>
+                  <p className="hz-muted">
+                    Status: <strong>{String(adminConfig.mail?.status || 'not_configured').replaceAll('_', ' ')}</strong>
+                    {adminConfig.mail?.source === 'environment' ? ' (from environment; saving here takes over)' : ''}
+                    {' — '}{adminConfig.mail?.detail}
+                  </p>
+                  <p className="hz-muted">
+                    For Cyverax BonoHost mail the mailbox is contact@cyverax.com;
+                    confirm the SMTP host and port in BonoHost webmail settings
+                    before saving — they are not guessed here. The password is
+                    write-only: encrypted at rest, never shown again.
+                  </p>
+                  {([
+                    ['host', 'SMTP host', 'e.g. mail.example.com — confirm with your provider'],
+                    ['port', 'SMTP port', '587 STARTTLS, 465 SSL, 25 none'],
+                    ['username', 'SMTP username', 'e.g. contact@cyverax.com'],
+                    ['fromName', 'From name', 'Nova Horizon'],
+                    ['fromEmail', 'From address', 'e.g. contact@cyverax.com'],
+                  ] as const).map(([field, label, placeholder]) => (
+                    <label className="hz-field" key={field}>
+                      <span>{label}</span>
+                      <input value={smtpInput[field] ?? ''} placeholder={placeholder} autoComplete="off"
+                        inputMode={field === 'port' ? 'numeric' : undefined}
+                        onChange={(e) => setSmtpInput((prev: any) => ({ ...prev, [field]: field === 'port' ? Number(e.target.value) : e.target.value }))} />
+                    </label>
+                  ))}
+                  <label className="hz-field">
+                    <span>Encryption</span>
+                    <select value={smtpInput.encryption}
+                      onChange={(e) => setSmtpInput((prev: any) => ({ ...prev, encryption: e.target.value }))}>
+                      <option value="starttls">STARTTLS (usually port 587)</option>
+                      <option value="ssl">SSL / implicit TLS (usually port 465)</option>
+                      <option value="none">None (plain, usually port 25)</option>
+                    </select>
+                  </label>
+                  <label className="hz-field">
+                    <span>SMTP password {adminConfig.mail?.passwordSet ? '(saved — leave blank to keep)' : ''}</span>
+                    <input type="password" value={smtpInput.password} autoComplete="new-password"
+                      placeholder={adminConfig.mail?.passwordSet ? '•••••••• (saved)' : 'Enter mailbox password'}
+                      onChange={(e) => setSmtpInput((prev: any) => ({ ...prev, password: e.target.value }))} />
+                  </label>
+                  <label className="hz-field">
+                    <span>Test recipient (blank = your email)</span>
+                    <input value={mailTestTo} placeholder={home.user.email} autoComplete="off"
+                      onChange={(e) => setMailTestTo(e.target.value)} />
+                  </label>
+                  <div className="hz-security-actions">
+                    <button className="hz-primary hz-primary-inline"
+                      onClick={() => void adminAction('mail-save')}>Save SMTP settings</button>
+                    <button className="hz-primary hz-primary-inline"
+                      onClick={() => void adminAction('mail-test')}>Send test email</button>
+                  </div>
+                  <h3>Email templates</h3>
+                  <p className="hz-muted">
+                    Branded Nova Horizon templates for forgot-password, verify,
+                    invite, alerts, and test mail. Use {'{{variables}}'} listed
+                    under each template. The footer below is the app's own
+                    signature block; it never changes any signature in your
+                    company webmail.
+                  </p>
+                  <label className="hz-field">
+                    <span>Template</span>
+                    <select value={templateKey}
+                      onChange={(e) => { setTemplateKey(e.target.value); setTemplateDraft(null); setTemplatePreview(null); }}>
+                      {(adminConfig.emailTemplates || []).map((t: any) => (
+                        <option key={t.key} value={t.key}>{t.label}{t.customized ? ' (customized)' : ''}</option>
+                      ))}
+                    </select>
+                  </label>
+                  {draft && (
                     <>
-                      <p className="hz-muted">
-                        Sending through {adminConfig.mail.host}:{adminConfig.mail.port}
-                        {adminConfig.mail.secure ? ' (implicit TLS)' : adminConfig.mail.starttls ? ' (STARTTLS when offered)' : ''}
-                        {' '}as {adminConfig.mail.from}. Password-reset and
-                        email-verification links are sent for real.
-                      </p>
+                      <p className="hz-muted">Variables: {(draft.variables || []).map((v: string) => `{{${v}}}`).join(' ')}</p>
+                      <label className="hz-field"><span>Subject</span>
+                        <input value={draft.subject} autoComplete="off"
+                          onChange={(e) => setTemplateDraft({ ...draft, subject: e.target.value })} /></label>
+                      <label className="hz-field"><span>Body (plain text or simple HTML)</span>
+                        <textarea rows={8} value={draft.body}
+                          onChange={(e) => setTemplateDraft({ ...draft, body: e.target.value })} /></label>
+                      <label className="hz-field"><span>Footer / app signature block</span>
+                        <textarea rows={3} value={draft.footer || ''}
+                          onChange={(e) => setTemplateDraft({ ...draft, footer: e.target.value })} /></label>
                       <div className="hz-security-actions">
-                        <button className="hz-primary hz-primary-inline"
-                          onClick={() => void adminAction('mail-test')}>
-                          Send test email to me
-                        </button>
+                        <button className="hz-primary hz-primary-inline" onClick={() => void adminAction('template-save')}>Save template</button>
+                        <button className="hz-link" onClick={() => void adminAction('template-preview')}>Preview</button>
+                        <button className="hz-link" onClick={() => void adminAction('template-test')}>Send template test</button>
+                        <button className="hz-link" onClick={() => void adminAction('template-reset')}>Reset to default</button>
                       </div>
+                      {templatePreview && (
+                        <div>
+                          <p className="hz-muted">Sample preview — Subject: {templatePreview.subject}</p>
+                          <iframe title="Email template preview" sandbox="" srcDoc={templatePreview.html}
+                            style={{ width: '100%', height: 420, border: '1px solid #e2e8f0', borderRadius: 12, background: '#fff' }} />
+                        </div>
+                      )}
                     </>
-                  ) : (
-                    <p className="hz-muted">
-                      Not configured yet. {adminConfig.mail?.detail
-                        || 'Set the HORIZON_SMTP_* environment values and restart.'}
-                    </p>
                   )}
                 </div>
                 <div className="hz-panel">
