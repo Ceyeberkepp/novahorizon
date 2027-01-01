@@ -109,6 +109,8 @@ See `.env.example`. Highlights:
   labelling each candidate discovered / provider-preset / guessed.
   Apply fills the SMTP fields; the password is still entered by the
   admin, and only a test send verifies. Manual fields remain.
+- Calendar editing (v0.10.2): event creator or an administrator can
+  edit title/start/end/notes in place (PATCH), same workspace rules.
 - Polish (v0.10.0): collapsible sidebar (persisted per person),
   auto-fit layout from phone to wide desktop, working top workspace
   switcher / calendar / notifications / profile menus, multiple

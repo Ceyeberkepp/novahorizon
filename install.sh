@@ -26,7 +26,7 @@
 # and the tail of the service log is printed.
 set -eu
 
-VERSION="0.10.1"
+VERSION="0.10.2"
 REPO="Ceyeberkepp/novahorizon"
 APP_DIR="${HORIZON_HOME:-/opt/nova-horizon}"
 WANTED_PORT="${PORT:-3000}"
