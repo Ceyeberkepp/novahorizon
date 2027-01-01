@@ -22,7 +22,7 @@ const json = (cookie, body) => ({
 });
 
 test('v0.10 polish: workspaces, app access, QR, calendar, integrations, preferences', async (t) => {
-  assert.equal(VERSION, '0.10.3');
+  assert.equal(VERSION, '0.10.4');
   const appServer = createServer((req, res) => {
     res.writeHead(req.url === '/api/health' ? 200 : 404, { 'content-type': 'application/json' });
     res.end('{"ok":true}');
@@ -285,6 +285,25 @@ test('v0.10 polish: workspaces, app access, QR, calendar, integrations, preferen
   assert.equal((await res.json()).user.role, 'member');
   res = await fetch(`${base}/api/horizon/admin/workspaces`, json(demotedCookie, { name: 'Nope2' }));
   assert.equal(res.status, 403);
+
+  // People CSV export (v0.10.4): admin-only inventory, allowlisted
+  // fields, no hashes/secrets.
+  res = await fetch(`${base}/api/horizon/admin/users.csv`,
+    { headers: { cookie: demotedCookie } });
+  assert.equal(res.status, 403);
+  res = await fetch(`${base}/api/horizon/admin/users.csv`,
+    { headers: { cookie: adminCookie } });
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-disposition') || '',
+    /nova-horizon-people\.csv/);
+  const peopleCsv = await res.text();
+  assert.ok(peopleCsv.includes('"Display Name","Email"'), peopleCsv);
+  assert.ok(peopleCsv.includes('admin@example.com'), peopleCsv);
+  assert.ok(peopleCsv.includes('member@example.com'), peopleCsv);
+  for (const leak of ['passwordHash', 'totpSecret', 'resetTokenHash',
+    'verifyTokenHash', 'scrypt']) {
+    assert.ok(!peopleCsv.includes(leak), leak);
+  }
 
   // Delete workspace guard: cannot delete the last one.
   res = await fetch(`${base}/api/horizon/admin/workspaces/${acme.id}`, {

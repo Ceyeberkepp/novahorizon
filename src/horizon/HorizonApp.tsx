@@ -373,6 +373,15 @@ export default function HorizonApp() {
         setPersonEmail(''); setPersonName(''); setPersonPassword(''); setPersonRole('member');
         setNotice('Person added. They must change the temporary password at first sign-in.');
         await reloadAdminConfig();
+      } else if (action === 'export-people') {
+        const res = await fetch('/api/horizon/admin/users.csv');
+        if (!res.ok) throw new Error('People export failed. Please try again.');
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = 'nova-horizon-people.csv'; a.click();
+        URL.revokeObjectURL(url);
+        setNotice('People CSV downloaded.');
       } else if (action === 'reset-link' && target) {
         const data = await adminRequest(
           `/api/horizon/admin/users/${target.id}/reset-link`, 'POST', {});
@@ -998,6 +1007,10 @@ export default function HorizonApp() {
                 </div>
                 <div className="hz-panel">
                   <h2><Users size={17} /> People</h2>
+                  <button className="hz-link"
+                    onClick={() => void adminAction('export-people')}>
+                    Download people CSV
+                  </button>
                   {(adminConfig.users || []).map((person: any) => (
                     <div className="hz-health-row" key={person.id}>
                       <span>{person.displayName} · {person.email}</span>

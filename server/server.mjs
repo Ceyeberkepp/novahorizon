@@ -28,7 +28,7 @@ import {
   historyEntry, signWebhookBody, summarizeHistory,
 } from './monitor.mjs';
 
-export const VERSION = '0.10.3';
+export const VERSION = '0.10.4';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -1395,6 +1395,39 @@ export async function createHorizonServer(options = {}) {
           }
           await activity(user, 'setup', 'Workspace name saved', name || '(cleared)');
           return send(res, 200, { ok: true, workspaceName: name || null });
+        }
+
+        if (route === 'GET /api/horizon/admin/users.csv') {
+          if (!adminOnly()) return;
+          // People inventory CSV (v0.10.4): admin-only, allowlisted
+          // fields only — never password hashes, TOTP secrets, or
+          // reset/verify token hashes. Formula-safe for spreadsheets.
+          const cell = (v) => {
+            let text = v === null || v === undefined ? '' : String(v);
+            if (/^[\s\uFEFF]*[=+\-@\t\r|%]/.test(text)) text = `'${text}`;
+            return `"${text.replace(/"/g, '""')}"`;
+          };
+          const users = await store.listUsers();
+          const headers = ['ID', 'Display Name', 'Email', 'Username', 'Role',
+            'Disabled', 'Email Verified', 'Two-Factor Enabled',
+            'Must Change Password', 'Terms Accepted', 'Created At'];
+          const rows = users.map((u) => [u.id, u.displayName, u.email,
+            u.username || '', u.role, u.disabled ? 'yes' : 'no',
+            u.emailVerified ? 'yes' : 'no', u.totpEnabled ? 'yes' : 'no',
+            u.mustChangePassword ? 'yes' : 'no',
+            u.termsVersion === TERMS.version ? 'yes' : 'no',
+            u.createdAt || '']);
+          const csv = '\uFEFF' + [headers, ...rows]
+            .map((row) => row.map(cell).join(',')).join('\r\n') + '\r\n';
+          await activity(user, 'security', 'People CSV exported',
+            `${rows.length} people`);
+          res.writeHead(200, {
+            'content-type': 'text/csv; charset=utf-8',
+            'content-disposition': 'attachment; filename="nova-horizon-people.csv"',
+            'cache-control': 'no-store',
+            'x-total-count': String(rows.length),
+          });
+          return res.end(csv);
         }
 
         if (route === 'POST /api/horizon/admin/users') {
