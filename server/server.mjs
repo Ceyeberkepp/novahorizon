@@ -33,7 +33,7 @@ import {
   tenantRoleOf, visibleTenants,
 } from './tenancy.mjs';
 
-export const VERSION = '0.11.0';
+export const VERSION = '0.11.1';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -601,6 +601,49 @@ export async function createHorizonServer(options = {}) {
     await audit(user, tenant.id, `provision.${status}`,
       `${kind}: ${detail}`);
     return record;
+  }
+
+  // Tenant lifecycle propagation (v0.11.1): when the master suspends
+  // or reactivates a tenant, tell every provisioned app (cloud only)
+  // so its claimed tenant/workspace suspends too and sessions there
+  // are revoked app-side. Failures are reported honestly per app;
+  // the Horizon launch gate blocks launches either way.
+  async function propagateLifecycle(user, tenant, action) {
+    const results = [];
+    if ((await deploymentMode()) !== 'cloud') return results;
+    const config = await suiteConfig();
+    const records = await loadProvisioning();
+    for (const record of records.filter(
+      (r) => r.tenantId === tenant.id && r.status === 'provisioned')) {
+      const cfg = config[record.kind];
+      if (!cfg?.url || !cfg.provisionPath) {
+        results.push({ kind: record.kind, ok: false,
+          detail: 'Provisioning endpoint not configured; app-side lifecycle not sent.' });
+        continue;
+      }
+      try {
+        const appSecret = env[`HORIZON_APP_${record.kind.toUpperCase()}_SSO_SECRET`] || '';
+        const res = await fetchImpl(new URL(cfg.provisionPath, cfg.url), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json',
+            ...(appSecret ? { authorization: `Bearer ${appSecret}` } : {}) },
+          body: JSON.stringify({ app: record.kind, action,
+            tenant: { id: tenant.id, name: tenant.name, slug: tenant.slug } }),
+          signal: AbortSignal.timeout(5000),
+        });
+        results.push({ kind: record.kind, ok: res.ok,
+          detail: res.ok ? `App confirmed ${action}.`
+            : `App answered HTTP ${res.status} for ${action}.` });
+      } catch (error) {
+        results.push({ kind: record.kind, ok: false,
+          detail: `App unreachable for ${action}: ${error.message}` });
+      }
+    }
+    for (const r of results) {
+      await audit(user, tenant.id, `lifecycle.${action}.${r.ok ? 'ok' : 'failed'}`,
+        `${r.kind}: ${r.detail}`);
+    }
+    return results;
   }
 
   // Tile probes are cached briefly so the dashboard does not hammer
@@ -1466,10 +1509,19 @@ export async function createHorizonServer(options = {}) {
           // workspace for this entitled app (honest states inside).
           const provision = await ensureProvisioned(user, tenant, kind, config);
           const { url: appUrl, launchPath, sso, embeddable } = config[kind];
-          const launchUrl = launchPath ? new URL(launchPath, appUrl).toString() : appUrl;
           const ent = entitlementsFor(tenant, plans, ALL_KINDS);
           const handoff = ent.features.ssoHandoff
             ? mintHandoff(user, tenant, active, kind) : null;
+          // Deliver the handoff token to the app in the URL fragment
+          // (v0.11.1): fragments are never sent to a server or logged,
+          // the app console exchanges it at POST /api/horizon/sso and
+          // strips it. Without this the minted token never reached
+          // the app and embedded launch could not sign anyone in.
+          const baseLaunchUrl = launchPath
+            ? new URL(launchPath, appUrl).toString() : appUrl;
+          const launchUrl = handoff
+            ? `${baseLaunchUrl}#horizon_token=${encodeURIComponent(handoff.token)}`
+            : baseLaunchUrl;
           const embedAllowed = Boolean(embeddable && ent.features.embeddedLaunch);
           const mode = embedAllowed ? 'embedded'
             : (sso && launchPath ? 'sso' : 'direct');
@@ -2390,6 +2442,8 @@ export async function createHorizonServer(options = {}) {
             }
             tenant.planId = body.planId;
           }
+          let lifecycle = [];
+          const previousStatus = tenant.status;
           if (body.status !== undefined) {
             if (!['active', 'suspended'].includes(body.status)) {
               return send(res, 400, { error: 'Status must be active or suspended.' });
@@ -2402,9 +2456,13 @@ export async function createHorizonServer(options = {}) {
               .map((k) => [k, body.appOverrides[k]]));
           }
           await saveTenants(tenants);
+          if (body.status !== undefined && body.status !== previousStatus) {
+            lifecycle = await propagateLifecycle(user, tenant,
+              body.status === 'suspended' ? 'suspend' : 'reactivate');
+          }
           await audit(user, tenant.id, 'tenant.updated',
             `plan=${tenant.planId || 'none'} status=${tenant.status}`);
-          return send(res, 200, {
+          return send(res, 200, { lifecycle,
             tenant: publicTenant(tenant, plans, user, await loadWorkspaces()) });
         }
         const tenantMemberMatch = url.pathname.match(
