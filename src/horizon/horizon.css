@@ -412,3 +412,142 @@ button.hz-avatar { border: 0; }
   .hz-panel { padding: 18px; border-radius: 20px; }
   .hz-login { padding: 28px 20px; }
 }
+
+/* v0.10.5 mobile-first dashboard: distinct drawer + bottom nav at
+   <=768px only. Desktop (>1024px) and tablet layout above 768px are
+   unchanged; logo A and the one-line wordmark are preserved exactly,
+   sidebar + right panels remain the desktop layout. */
+.hz-bottom-nav, .hz-mobile-menu, .hz-drawer-overlay, .hz-drawer-close { display: none; }
+@media (max-width: 768px) {
+  html, body { overflow-x: clip; max-width: 100%; }
+  .hz-shell { flex-direction: column; min-height: 100dvh; width: 100%; max-width: 100vw; }
+  .hz-shell *, .hz-shell *::before, .hz-shell *::after { box-sizing: border-box; }
+  /* Drawer: sidebar leaves the flow, slides over content */
+  .hz-sidebar, .hz-sidebar-collapsed {
+    position: fixed; inset: 0 auto 0 0; z-index: 60;
+    width: min(86vw, 320px); flex: none; height: 100dvh;
+    padding: calc(16px + env(safe-area-inset-top)) 16px calc(16px + env(safe-area-inset-bottom));
+    transform: translateX(-105%); transition: transform 200ms ease;
+    border-right: 1px solid var(--hz-glass-edge); border-bottom: 0;
+    overflow-y: auto; overscroll-behavior: contain;
+    background: var(--hz-card);
+  }
+  .hz-sidebar-open { transform: translateX(0); box-shadow: 24px 0 60px rgba(20,30,70,.28); }
+  .hz-drawer-overlay {
+    display: block; position: fixed; inset: 0; z-index: 59;
+    border: 0; padding: 0; background: rgba(10,16,34,.44); cursor: pointer;
+  }
+  .hz-drawer-close {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 44px; height: 44px; margin-left: auto; border: 0; border-radius: 12px;
+    background: none; color: var(--hz-label); cursor: pointer; flex: 0 0 auto;
+  }
+  .hz-collapse { display: none; }
+  .hz-brand { padding: 2px 2px 16px; gap: 8px; }
+  .hz-logo { width: 46px; }
+  .hz-wordmark { font-size: 20px; white-space: nowrap; }
+  .hz-sidebar-collapsed .hz-brand { flex-direction: row; }
+  .hz-sidebar-collapsed .hz-nav-label { display: inline; }
+  .hz-sidebar-collapsed .hz-nav, .hz-sidebar-collapsed .hz-settings { display: flex; }
+  .hz-nav { flex-direction: column; overflow-y: auto; overflow-x: hidden; padding-bottom: 6px; }
+  .hz-nav-item { width: 100%; white-space: normal; min-height: 48px; padding: 12px 14px; font-size: 16px; }
+  .hz-settings { margin-top: auto; border-top: 1px solid var(--hz-separator); }
+  /* Main column clears the bottom nav */
+  .hz-main { width: 100%; max-width: 100vw; min-width: 0; padding: 14px 14px calc(96px + env(safe-area-inset-bottom)); }
+  .hz-toolbar { display: grid; grid-template-columns: 44px minmax(0,1fr); gap: 10px; margin-bottom: 20px; align-items: center; }
+  .hz-search { grid-column: 1 / -1; }
+  .hz-mobile-menu {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 44px; height: 44px; flex: 0 0 auto; border-radius: 50%;
+    border: 1px solid var(--hz-glass-edge); background: var(--hz-glass);
+    color: var(--hz-label); cursor: pointer;
+  }
+  .hz-search { order: 3; flex: 1 1 100%; width: 100%; max-width: none; min-height: 48px; }
+  .hz-search input { font-size: 16px; min-width: 0; }
+  .hz-toolbar-right { flex: 1 1 auto; min-width: 0; justify-content: flex-end; gap: 8px; flex-wrap: nowrap; }
+  .hz-workspace { min-height: 44px; padding: 8px 12px; font-size: 14px; min-width: 0; }
+  .hz-workspace-name { max-width: 30vw; }
+  .hz-icon-button, .hz-avatar { width: 44px; height: 44px; flex: 0 0 auto; }
+  .hz-menu { position: fixed; left: 12px; right: 12px; top: calc(64px + env(safe-area-inset-top));
+    min-width: 0; max-width: none; max-height: calc(100dvh - 160px); overflow-y: auto; z-index: 70; }
+  .hz-menu-right { left: 12px; right: 12px; }
+  .hz-menu-item { min-height: 48px; }
+  .hz-title { font-size: 32px; line-height: 1.12; overflow-wrap: anywhere; }
+  .hz-tagline { font-size: 16px; margin-top: 8px; }
+  .hz-tabs { display: flex; width: 100%; max-width: 100%; overflow-x: auto; margin: 20px 0 16px;
+    -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+  .hz-tab { flex: 1 0 auto; min-height: 44px; padding: 10px 16px; }
+  /* Stacked cards + panels, no shared-row stretch */
+  .hz-home-layout, .hz-panels, .hz-integration-grid { grid-template-columns: minmax(0,1fr); gap: 14px; }
+  .hz-grid { grid-template-columns: minmax(0,1fr); grid-auto-rows: auto; gap: 12px; }
+  .hz-tile, .hz-compact .hz-tile { height: auto; min-height: 96px; padding: 16px; gap: 12px; }
+  .hz-tile-icon { width: 48px; height: 48px; }
+  .hz-tile-name { font-size: 17px; }
+  .hz-panel { padding: 18px 16px; border-radius: 20px; min-width: 0; overflow-wrap: anywhere; }
+  .hz-health-row { flex-wrap: wrap; gap: 4px 12px; }
+  .hz-health-row > * { min-width: 0; overflow-wrap: anywhere; }
+  .hz-attention-list { max-height: none; overflow: visible; }
+  .hz-settings-view { gap: 14px; max-width: 100%; }
+  .hz-access-row { flex-direction: column; align-items: stretch; }
+  .hz-access-cell { flex: 1 1 auto; width: 100%; }
+  .hz-access-cell select, .hz-field input, .hz-field select, .hz-field textarea {
+    width: 100%; min-height: 48px; font-size: 16px;
+  }
+  .hz-primary, .hz-external { min-height: 48px; display: inline-flex; align-items: center; justify-content: center; }
+  .hz-primary-inline { align-self: stretch; }
+  .hz-security-actions { flex-direction: column; align-items: stretch; }
+  .hz-security-actions .hz-link { min-height: 44px; text-align: left; }
+  .hz-qr { flex-direction: column; align-items: flex-start; }
+  .hz-qr img { width: min(208px, 72vw); height: auto; }
+  .hz-terms { max-height: 46dvh; }
+  /* Tables / charts / media / code never widen the page */
+  .hz-shell table { display: block; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .hz-shell img, .hz-shell svg, .hz-shell canvas, .hz-shell video { max-width: 100%; height: auto; }
+  .hz-shell pre { max-width: 100%; overflow-x: auto; }
+  .hz-shell [role="dialog"] { max-width: calc(100vw - 24px); max-height: calc(100dvh - 24px); overflow-y: auto; }
+  /* Compact login, clear of the edges, typeable */
+  .hz-center { padding: 14px 12px calc(14px + env(safe-area-inset-bottom)); align-items: flex-start; }
+  .hz-login { width: min(430px, calc(100vw - 24px)); max-width: calc(100vw - 24px);
+    padding: 24px 18px; border-radius: 24px; gap: 13px; margin: auto 0; }
+  .hz-brand-login .hz-logo { width: 44px; }
+  .hz-brand-login .hz-wordmark { font-size: 21px; }
+  .hz-login .hz-tagline { font-size: 15px; }
+  .hz-eye { width: 44px; height: 44px; align-items: center; justify-content: center; right: 2px; }
+  /* Bottom nav */
+  .hz-bottom-nav {
+    display: grid; grid-template-columns: repeat(5, minmax(0,1fr));
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 55;
+    padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
+    background: #eef3fb; border-top: 1px solid var(--hz-separator);
+    box-shadow: 0 -8px 28px rgba(30,50,110,.14);
+  }
+  .hz-bottom-item {
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    min-height: 54px; min-width: 0; padding: 6px 2px; border: 0; border-radius: 14px;
+    background: none; color: var(--hz-secondary-label); font: inherit; font-size: 11px; cursor: pointer;
+  }
+  .hz-bottom-item span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hz-bottom-active { color: var(--hz-blue); background: var(--hz-selected); font-weight: 650; }
+}
+@media (max-width: 380px) {
+  .hz-workspace-name { max-width: 22vw; }
+  .hz-title { font-size: 29px; }
+  .hz-main { padding-left: 12px; padding-right: 12px; }
+}
+
+@media (max-width: 768px) and (prefers-color-scheme: dark) { .hz-bottom-nav { background: #131b31; } }
+@media (max-width: 768px) { .hz-shell[data-theme='dark'] .hz-bottom-nav { background: #131b31; } }
+
+/* Wordmark stays one line and unclipped inside the sidebar at desktop widths */
+@media (min-width: 769px) {
+  .hz-brand { min-width: 0; gap: 8px; }
+  .hz-logo { width: clamp(44px, 4vw, 58px); flex: 0 0 auto; }
+  .hz-wordmark { font-size: clamp(20px, 1.7vw, 25px); }
+  .hz-collapse { flex: 0 0 auto; }
+}
+@media (max-width: 768px) {
+  .hz-toolbar-right { gap: 6px; overflow: hidden; }
+  .hz-workspace { padding: 8px 10px; }
+  .hz-workspace-name { max-width: 18vw; }
+  .hz-icon-button, .hz-avatar { width: 40px; height: 40px; }
+}

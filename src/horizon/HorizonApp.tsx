@@ -14,7 +14,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Bell, CalendarDays, ChevronDown, Eye, EyeOff, FileText, FolderOpen, HardDrive, Headphones,
   Home, LogOut, Mail, MonitorSmartphone, Network, PanelLeft, Plug, Search, Server, Settings,
-  ShieldCheck, Trash2, UserRound, Users, LayoutGrid,
+  ShieldCheck, Trash2, UserRound, Users, LayoutGrid, Menu, X,
 } from 'lucide-react';
 import { NOVA_HORIZON_LOGO } from './logo';
 import './horizon.css';
@@ -71,6 +71,7 @@ export default function HorizonApp() {
   const [tab, setTab] = useState<'apps' | 'activity' | 'health' | 'calendar' | 'integrations'>('apps');
   const [view, setView] = useState<'home' | 'settings'>('home');
   const [search, setSearch] = useState('');
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [activity, setActivity] = useState<Array<Record<string, string>>>([]);
   const [activityLoading, setActivityLoading] = useState(false);
@@ -646,7 +647,8 @@ export default function HorizonApp() {
   return (
     <div className={`hz-shell${preferences.density === 'compact' ? ' hz-compact' : ''}${preferences.reduceMotion ? ' hz-reduce-motion' : ''}`}
       data-theme={preferences.theme || 'system'}>
-      <aside className={`hz-sidebar${sidebarCollapsed ? ' hz-sidebar-collapsed' : ''}`}>
+      <>{mobileNavOpen && <button type="button" className="hz-drawer-overlay" aria-label="Close navigation" onClick={() => setMobileNavOpen(false)} />}
+      <aside className={`hz-sidebar${sidebarCollapsed ? ' hz-sidebar-collapsed' : ''}${mobileNavOpen ? ' hz-sidebar-open' : ''}`} aria-label="Nova Horizon navigation">
         <div className="hz-brand">
           <img src={NOVA_HORIZON_LOGO} alt="" className="hz-logo" />
           <span className="hz-wordmark hz-nav-label">Nova <span className="hz-wordmark-accent">Horizon</span></span>
@@ -656,37 +658,43 @@ export default function HorizonApp() {
             onClick={() => void savePreferences({ sidebarCollapsed: !sidebarCollapsed })}>
             <PanelLeft size={18} />
           </button>
+          <button type="button" className="hz-drawer-close" aria-label="Close navigation"
+            onClick={() => setMobileNavOpen(false)}><X size={20} /></button>
         </div>
         <nav className="hz-nav" aria-label="Nova apps">
           <button className={view === 'home' && tab === 'apps' ? 'hz-nav-item hz-nav-active' : 'hz-nav-item'}
-            title="Home" onClick={() => { setView('home'); setTab('apps'); }}>
+            title="Home" onClick={() => { setView('home'); setTab('apps'); setMobileNavOpen(false); }}>
             <Home size={19} /> <span className="hz-nav-label">Home</span>
           </button>
           <button className={view === 'home' && tab === 'calendar' ? 'hz-nav-item hz-nav-active' : 'hz-nav-item'}
-            title="Calendar" onClick={() => { setView('home'); setTab('calendar'); }}>
+            title="Calendar" onClick={() => { setView('home'); setTab('calendar'); setMobileNavOpen(false); }}>
             <CalendarDays size={19} /> <span className="hz-nav-label">Calendar</span>
           </button>
           <button className={view === 'home' && tab === 'integrations' ? 'hz-nav-item hz-nav-active' : 'hz-nav-item'}
-            title="Integrations" onClick={() => { setView('home'); setTab('integrations'); }}>
+            title="Integrations" onClick={() => { setView('home'); setTab('integrations'); setMobileNavOpen(false); }}>
             <Plug size={19} /> <span className="hz-nav-label">Integrations</span>
           </button>
           {home.tiles.map((tile) => {
             const Icon = TILE_ICONS[tile.kind] || LayoutGrid;
             return (
-              <button key={tile.kind} className="hz-nav-item" title={tile.name} onClick={() => void launch(tile)}>
+              <button key={tile.kind} className="hz-nav-item" title={tile.name} onClick={() => { setMobileNavOpen(false); void launch(tile); }}>
                 <Icon size={19} /> <span className="hz-nav-label">{tile.name}</span>
               </button>
             );
           })}
         </nav>
         <button className={view === 'settings' ? 'hz-nav-item hz-settings hz-nav-active' : 'hz-nav-item hz-settings'}
-          title="Settings" onClick={() => setView('settings')}>
+          title="Settings" onClick={() => { setView('settings'); setMobileNavOpen(false); }}>
           <Settings size={19} /> <span className="hz-nav-label">Settings</span>
         </button>
-      </aside>
+      </aside></>
 
       <main className="hz-main">
         <header className="hz-toolbar">
+          <button type="button" className="hz-mobile-menu" aria-label="Open navigation"
+            aria-expanded={mobileNavOpen} onClick={() => setMobileNavOpen(true)}>
+            <Menu size={21} />
+          </button>
           <label className="hz-search">
             <Search size={17} />
             <input value={search} onChange={(e) => setSearch(e.target.value)}
@@ -1385,7 +1393,7 @@ export default function HorizonApp() {
                 {visibleTiles.map((tile) => {
                   const Icon = TILE_ICONS[tile.kind] || LayoutGrid;
                   return (
-                    <button key={tile.kind} className="hz-tile" onClick={() => void launch(tile)}>
+                    <button key={tile.kind} className="hz-tile" onClick={() => { setMobileNavOpen(false); void launch(tile); }}>
                       <span className={`hz-tile-icon hz-tile-icon-${tile.kind}`}><Icon size={26} /></span>
                       <span className="hz-tile-text">
                         <span className="hz-tile-name">{tile.name}</span>
@@ -1638,6 +1646,28 @@ export default function HorizonApp() {
           </>
         )}
       </main>
+      <nav className="hz-bottom-nav" aria-label="Mobile">
+        <button type="button" className={view === 'home' && tab === 'apps' ? 'hz-bottom-item hz-bottom-active' : 'hz-bottom-item'}
+          onClick={() => { setView('home'); setTab('apps'); setMobileNavOpen(false); }}>
+          <Home size={21} /><span>Home</span>
+        </button>
+        <button type="button" className={view === 'home' && tab === 'calendar' ? 'hz-bottom-item hz-bottom-active' : 'hz-bottom-item'}
+          onClick={() => { setView('home'); setTab('calendar'); setMobileNavOpen(false); }}>
+          <CalendarDays size={21} /><span>Calendar</span>
+        </button>
+        <button type="button" className={view === 'home' && tab === 'integrations' ? 'hz-bottom-item hz-bottom-active' : 'hz-bottom-item'}
+          onClick={() => { setView('home'); setTab('integrations'); setMobileNavOpen(false); }}>
+          <Plug size={21} /><span>Apps</span>
+        </button>
+        <button type="button" className={view === 'settings' ? 'hz-bottom-item hz-bottom-active' : 'hz-bottom-item'}
+          onClick={() => { setView('settings'); setMobileNavOpen(false); }}>
+          <Settings size={21} /><span>Settings</span>
+        </button>
+        <button type="button" className="hz-bottom-item" aria-label="Open all navigation"
+          aria-expanded={mobileNavOpen} onClick={() => setMobileNavOpen(true)}>
+          <Menu size={21} /><span>Menu</span>
+        </button>
+      </nav>
     </div>
   );
 }
