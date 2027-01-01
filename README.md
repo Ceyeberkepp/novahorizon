@@ -109,6 +109,11 @@ See `.env.example`. Highlights:
   labelling each candidate discovered / provider-preset / guessed.
   Apply fills the SMTP fields; the password is still entered by the
   admin, and only a test send verifies. Manual fields remain.
+- People CSV export (v0.10.4): an administrator can download a
+  people inventory CSV from **Settings > People** (name, email,
+  role, disabled/verified/two-factor/terms state, created date).
+  Allowlisted fields only — never password hashes or secrets —
+  formula-safe, admin-only, and the export is recorded in activity.
 - People roles (v0.10.3): an administrator can promote a member to
   administrator or demote an administrator to member in
   **Settings > People** (Make admin / Make member). Role was
