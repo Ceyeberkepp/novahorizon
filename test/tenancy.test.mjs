@@ -15,7 +15,7 @@ const KINDS = ['horus', 'nexusrmm', 'horussupport', 'nexuscrm', 'novamdm',
   'workspace', 'novamail', 'sites', 'lightnas'];
 
 test('v0.11 tenancy units: plans, no invented prices, gating order', () => {
-  assert.equal(VERSION, '0.11.0');
+  assert.equal(VERSION, '0.11.1');
   const plans = defaultPlans(KINDS);
   for (const plan of Object.values(plans)) assert.equal(plan.priceLabel, null);
   assert.equal(plans.free.apps.horus, false);
@@ -187,6 +187,13 @@ test('v0.11 cloud: tenants isolated, plan gates launch, first click provisions, 
   ({ body } = await call(base, acmeCookie, 'POST', '/api/horizon/apps/workspace/launch', {}));
   assert.equal(body.handoff.configured, true);
   const token = body.handoff.token;
+  // v0.11.1: the token is delivered to the app in the URL fragment
+  // (embedded + full-window URLs), never in the query string.
+  assert.ok(body.url.endsWith(`#horizon_token=${encodeURIComponent(token)}`),
+    'launch URL carries fragment token');
+  assert.ok(body.embed.url.endsWith(`#horizon_token=${encodeURIComponent(token)}`),
+    'embed URL carries fragment token');
+  assert.ok(!body.url.includes('?horizon_token'), 'token never in query');
   let verify = await fetch(`${base}/api/horizon/sso/verify`, {
     method: 'POST',
     headers: { 'content-type': 'application/json',
@@ -234,11 +241,21 @@ test('v0.11 cloud: tenants isolated, plan gates launch, first click provisions, 
   assert.equal(body.counts.provisioned, 1);
   assert.equal(body.billing.status, 'not_configured');
 
-  // Suspended tenant cannot launch.
-  await call(base, master, 'PUT', `/api/horizon/admin/tenants/${acme.id}`, {
-    status: 'suspended' });
+  // Suspended tenant cannot launch, and the suspend propagates to
+  // provisioned apps (v0.11.1 lifecycle); reactivate propagates too.
+  ({ body } = await call(base, master, 'PUT', `/api/horizon/admin/tenants/${acme.id}`, {
+    status: 'suspended' }));
+  assert.equal(body.lifecycle.length, 1);
+  assert.equal(body.lifecycle[0].kind, 'workspace');
+  assert.equal(body.lifecycle[0].ok, true);
+  assert.equal(provisionCalls.at(-1).action, 'suspend');
+  assert.equal(provisionCalls.at(-1).tenant.id, acme.id);
   ({ res } = await call(base, acmeCookie, 'POST', '/api/horizon/apps/workspace/launch', {}));
   assert.equal(res.status, 403);
+  ({ body } = await call(base, master, 'PUT', `/api/horizon/admin/tenants/${acme.id}`, {
+    status: 'active' }));
+  assert.equal(body.lifecycle[0].ok, true);
+  assert.equal(provisionCalls.at(-1).action, 'reactivate');
 });
 
 test('v0.11 self-hosted: no auto-provisioning, legacy tenant unrestricted, plans price configurable', async (t) => {

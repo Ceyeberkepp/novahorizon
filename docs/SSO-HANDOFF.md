@@ -1,4 +1,4 @@
-# Nova Horizon SSO handoff + provisioning contract (v0.11)
+# Nova Horizon SSO handoff + provisioning contract (v0.11.1)
 
 How a suite app accepts a Horizon launch as already-signed-in, and how
 Horizon auto-provisions a tenant workspace inside the app on first
@@ -22,9 +22,16 @@ in **cloud** deployment mode it auto-provisions (below), then returns:
 ```
 
 Embedded launch requires the operator to mark the app embeddable in
-Settings (the app must also allow framing: no `X-Frame-Options: DENY`
-for the Horizon origin). Otherwise Horizon shows its in-app shell with
-an explicit "Open full window" action.
+Settings (the app must also allow framing for the exact Horizon
+origin). Otherwise Horizon shows its in-app shell with an explicit
+"Open full window" action.
+
+When a handoff token is minted, Horizon appends it to the launch
+and embed URLs as a URL fragment: `#horizon_token=<JWT>`. Fragments
+are never sent to a server or written to logs. The app console reads
+the fragment, exchanges the token at its own `POST /api/horizon/sso`,
+strips the fragment, and reloads already signed in to the claimed
+tenant. Apps must never accept the token from the query string.
 
 ## Handoff token
 
@@ -82,6 +89,38 @@ workspace exists, app-side setup pending); endpoint error →
 `failed` with the real detail and a retry in Provisioning;
 self-hosted deployment → `not_available_self_hosted` and no
 auto-provisioning ever runs.
+
+Provisioning must be idempotent by Horizon tenant id and must never
+claim the app's default/operator workspace. SSO must land only in
+the already-claimed tenant — never the default workspace and never
+a just-in-time tenant. A `master_admin` launch must not create or
+expose an operator account inside the client tenant (invisible
+master).
+
+## Lifecycle
+
+When the master suspends or reactivates a tenant, Horizon calls
+each provisioned app's provision path (cloud only) with
+`{ "app": "<kind>", "action": "suspend" | "reactivate",
+"tenant": { "id": "…", "name": "…", "slug": "…" } }` and the same
+Bearer secret. The app suspends its claimed tenant/workspace and
+revokes sessions there. Per-app results are returned to the master
+and audited; a failed call is reported, never hidden, and the
+Horizon launch gate blocks launches either way. Deprovision is an
+app-side lifecycle action (`"action": "deprovision"`) that disables
+access and retains data for operator export/deletion.
+
+## App-side status
+
+- **NovaMDM v0.58** and **Nexus CRM v0.61** implement the full
+  contract: idempotent provisioning, claimed-tenant SSO landing,
+  exact-origin embed (`HORIZON_EMBED_ORIGIN`), cloud-only gate,
+  invisible master, suspend/reactivate/deprovision lifecycle.
+  Configure provision path `/api/horizon/provision` and SSO launch
+  path `/` for both.
+- Other suite apps do not meet the contract yet; their launches
+  stay honest (direct/SSO-path or not-configured) until their
+  app-side work lands.
 
 ## Tenancy + plans
 

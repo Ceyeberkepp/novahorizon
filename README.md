@@ -60,7 +60,10 @@ docker run -d --name nova-horizon -p 3000:3000 \
   nova-horizon
 ```
 
-## Zoho-like depth (v0.11)
+## Zoho-like depth (v0.11, app contract v0.11.1)
+
+v0.11.1 delivers the SSO handoff token to apps in the URL fragment and propagates tenant suspend/reactivate to provisioned apps. NovaMDM v0.58 and Nexus CRM v0.61 implement the full app-side contract (see `docs/SSO-HANDOFF.md`); other suite apps do not yet.
+
 
 Tabs: **Home** (welcome dashboard), **Apps**, **Workspaces / Tenants**,
 **Plans & Entitlements**, **Users / Roles**, **Provisioning**,
