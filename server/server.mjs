@@ -28,7 +28,7 @@ import {
   historyEntry, signWebhookBody, summarizeHistory,
 } from './monitor.mjs';
 
-export const VERSION = '0.10.2';
+export const VERSION = '0.10.3';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -1438,11 +1438,41 @@ export async function createHorizonServer(options = {}) {
         }
 
         const adminUserMatch = url.pathname.match(
-          /^\/api\/horizon\/admin\/users\/([^/]+)\/(reset-link|disabled)$/);
+          /^\/api\/horizon\/admin\/users\/([^/]+)\/(reset-link|disabled|role)$/);
         if (req.method === 'POST' && adminUserMatch) {
           if (!adminOnly()) return;
           const target = await store.getUserById(decodeURIComponent(adminUserMatch[1]));
           if (!target) return send(res, 404, { error: 'Person not found.' });
+          if (adminUserMatch[2] === 'role') {
+            // v0.10.3: promote/demote in Settings > People. Role was
+            // previously fixed at account creation. A role change
+            // signs the person out everywhere so the new role is the
+            // one their next session carries.
+            const { role } = await readJson(req);
+            if (!['admin', 'member'].includes(role)) {
+              return send(res, 400, { error: 'Role must be admin or member.' });
+            }
+            if (target.id === user.id) {
+              return send(res, 400, { error: 'You cannot change your own role. Ask another administrator.' });
+            }
+            if (role === target.role) {
+              return send(res, 200, { user: publicUser(target), unchanged: true });
+            }
+            if (role === 'member' && target.role === 'admin' && !target.disabled) {
+              const admins = (await store.listUsers())
+                .filter((u) => u.role === 'admin' && !u.disabled);
+              if (admins.length <= 1) {
+                return send(res, 400, { error: 'Keep at least one enabled administrator.' });
+              }
+            }
+            const updated = await store.updateUser(target.id, {
+              role, sessionVersion: (target.sessionVersion || 1) + 1,
+            });
+            await store.revokeUserSessions(target.id);
+            await activity(user, 'security', 'Role changed',
+              `${target.email}: ${target.role} -> ${role}`);
+            return send(res, 200, { user: publicUser(updated) });
+          }
           if (adminUserMatch[2] === 'reset-link') {
             if (target.disabled) return send(res, 400, { error: 'Enable the account before issuing a reset link.' });
             const token = b64url(randomBytes(32));

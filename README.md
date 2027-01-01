@@ -109,6 +109,13 @@ See `.env.example`. Highlights:
   labelling each candidate discovered / provider-preset / guessed.
   Apply fills the SMTP fields; the password is still entered by the
   admin, and only a test send verifies. Manual fields remain.
+- People roles (v0.10.3): an administrator can promote a member to
+  administrator or demote an administrator to member in
+  **Settings > People** (Make admin / Make member). Role was
+  previously fixed at account creation. You cannot change your own
+  role, at least one enabled administrator is always kept, and a
+  role change signs that person out everywhere so their next
+  session carries the new role.
 - Calendar editing (v0.10.2): event creator or an administrator can
   edit title/start/end/notes in place (PATCH), same workspace rules.
 - Polish (v0.10.0): collapsible sidebar (persisted per person),
