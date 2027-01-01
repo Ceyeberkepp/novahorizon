@@ -12,9 +12,10 @@
 // native functionality added on top in their shells.
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Bell, CalendarDays, ChevronDown, Eye, EyeOff, FileText, FolderOpen, HardDrive, Headphones,
-  Home, LogOut, Mail, MonitorSmartphone, Network, PanelLeft, Plug, Search, Server, Settings,
-  ShieldCheck, Trash2, UserRound, Users, LayoutGrid, Menu, X,
+  Bell, Building2, CalendarDays, ChevronDown, CreditCard, Eye, EyeOff, FileText, FolderOpen,
+  HardDrive, Headphones, Home, Lock, LogOut, Mail, MonitorSmartphone, Network, PanelLeft, Plug,
+  Rocket, ScrollText, Search, Server, Settings, ShieldCheck, Trash2, UserRound, Users,
+  LayoutGrid, Menu, X,
 } from 'lucide-react';
 import { NOVA_HORIZON_LOGO } from './logo';
 import './horizon.css';
@@ -31,9 +32,15 @@ interface Tile {
   deepStatusConfigured?: boolean;
   history?: { checks: number; uptimePct: number | null;
     lastChangeAt: string | null; consecutiveFailures: number } | null;
+  entitled?: boolean; locked?: boolean; planName?: string;
+  embeddable?: boolean; provisionState?: string;
 }
+type HorizonTab = 'home' | 'apps' | 'tenants' | 'plans' | 'users'
+  | 'provisioning' | 'billing' | 'activity' | 'health' | 'calendar'
+  | 'integrations' | 'app';
 interface HorizonHome {
-  user: { id: string; email: string; displayName: string; role: string };
+  user: { id: string; email: string; displayName: string; role: string; isMaster?: boolean };
+  deploymentMode?: string; tenant?: any; tenants?: Array<any>;
   workspaceName: string | null;
   workspaces?: Array<any>;
   activeWorkspaceId?: string | null;
@@ -68,7 +75,7 @@ function greeting(): string {
 export default function HorizonApp() {
   const [home, setHome] = useState<HorizonHome | null>(null);
   const [authState, setAuthState] = useState<'loading' | 'anonymous' | 'ready'>('loading');
-  const [tab, setTab] = useState<'apps' | 'activity' | 'health' | 'calendar' | 'integrations'>('apps');
+  const [tab, setTab] = useState<HorizonTab>('home');
   const [view, setView] = useState<'home' | 'settings'>('home');
   const [search, setSearch] = useState('');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -112,7 +119,7 @@ export default function HorizonApp() {
   const [novagate, setNovagate] = useState<Record<string, any> | null>(null);
   const [adminConfig, setAdminConfig] = useState<any>(null);
   const [workspaceInput, setWorkspaceInput] = useState('');
-  const [appInputs, setAppInputs] = useState<Record<string, { url: string; health: string; launchPath: string; sso: boolean; statusPath: string }>>({});
+  const [appInputs, setAppInputs] = useState<Record<string, { url: string; health: string; launchPath: string; sso: boolean; statusPath: string; embeddable: boolean; provisionPath: string }>>({});
   const [personEmail, setPersonEmail] = useState('');
   const [personName, setPersonName] = useState('');
   const [personRole, setPersonRole] = useState<'member' | 'admin'>('member');
@@ -126,6 +133,24 @@ export default function HorizonApp() {
   const [templatePreview, setTemplatePreview] = useState<any>(null);
   const [discoverEmail, setDiscoverEmail] = useState('');
   const [discovery, setDiscovery] = useState<any>(null);
+  // v0.11 Zoho-like depth state
+  const [dashboard, setDashboard] = useState<any>(null);
+  const [tenantsData, setTenantsData] = useState<any>(null);
+  const [tenantDetail, setTenantDetail] = useState<any>(null);
+  const [plansData, setPlansData] = useState<any>(null);
+  const [usersRoles, setUsersRoles] = useState<any>(null);
+  const [provisioning, setProvisioning] = useState<any>(null);
+  const [billing, setBilling] = useState<any>(null);
+  const [auditEntries, setAuditEntries] = useState<Array<any>>([]);
+  const [embeddedApp, setEmbeddedApp] = useState<any>(null);
+  const [newTenantName, setNewTenantName] = useState('');
+  const [newTenantPlan, setNewTenantPlan] = useState('free');
+  const [newTenantAdminEmail, setNewTenantAdminEmail] = useState('');
+  const [memberEmail, setMemberEmail] = useState('');
+  const [memberName, setMemberName] = useState('');
+  const [memberPassword, setMemberPassword] = useState('');
+  const [memberRole, setMemberRole] = useState('member');
+  const [priceInputs, setPriceInputs] = useState<Record<string, string>>({});
 
   const loadHome = useCallback(async () => {
     const res = await fetch('/api/horizon/home');
@@ -164,6 +189,21 @@ export default function HorizonApp() {
 
   useEffect(() => {
     if (authState !== 'ready') return;
+    const load = (path: string, set: (v: any) => void) => {
+      fetch(path).then(async (r) => { if (r.ok) set(await r.json()); })
+        .catch(() => undefined);
+    };
+    if (tab === 'home') load('/api/horizon/dashboard', setDashboard);
+    if (tab === 'tenants') load('/api/horizon/tenants', setTenantsData);
+    if (tab === 'plans') load('/api/horizon/plans', setPlansData);
+    if (tab === 'users') load('/api/horizon/users-roles', setUsersRoles);
+    if (tab === 'provisioning') load('/api/horizon/provisioning', setProvisioning);
+    if (tab === 'billing') load('/api/horizon/billing', setBilling);
+    if (tab === 'activity') {
+      fetch('/api/horizon/audit').then(async (r) => {
+        if (r.ok) setAuditEntries((await r.json()).entries || []);
+      }).catch(() => undefined);
+    }
     if (tab === 'integrations') {
       fetch('/api/horizon/integrations').then(async (r) => {
         if (r.ok) setIntegrations(await r.json());
@@ -197,6 +237,8 @@ export default function HorizonApp() {
             url: a.url || '', health: a.health || '/api/health',
             launchPath: a.launchPath || '', sso: Boolean(a.sso),
             statusPath: a.statusPath || '',
+            embeddable: Boolean(a.embeddable),
+            provisionPath: a.provisionPath || '',
           },
         ])));
       }).catch(() => undefined);
@@ -205,14 +247,105 @@ export default function HorizonApp() {
 
   const launch = async (tile: Tile) => {
     setNotice(null);
+    if (tile.locked) {
+      setNotice(`${tile.name} is not included in the ${tile.planName || 'current'} plan. See Plans & Entitlements.`);
+      setView('home'); setTab('plans');
+      return;
+    }
     const res = await fetch(`/api/horizon/apps/${tile.kind}/launch`, { method: 'POST' });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       setNotice(data.error || `${tile.name} is not configured yet.`);
+      if (data.code === 'not_entitled') { setView('home'); setTab('plans'); }
       return;
     }
-    if (data.url && data.url !== '/') window.open(data.url, '_blank', 'noopener');
-    else setNotice(data.note || `${tile.name} is administered inside NovaCloud.`);
+    // Stay inside the Horizon window: embedded iframe where the app
+    // allows framing, otherwise the in-app shell with an explicit
+    // Open full window action.
+    setEmbeddedApp({ kind: tile.kind, name: tile.name, ...data });
+    setView('home'); setTab('app');
+    void loadHome();
+  };
+
+  const depthAction = async (action: string, target?: any) => {
+    setNotice(null);
+    try {
+      const refresh = async () => {
+        const paths: Record<string, [string, (v: any) => void]> = {
+          tenants: ['/api/horizon/tenants', setTenantsData],
+          plans: ['/api/horizon/plans', setPlansData],
+          users: ['/api/horizon/users-roles', setUsersRoles],
+          provisioning: ['/api/horizon/provisioning', setProvisioning],
+          billing: ['/api/horizon/billing', setBilling],
+          home: ['/api/horizon/dashboard', setDashboard],
+        };
+        for (const [path, set] of Object.values(paths)) {
+          const r = await fetch(path);
+          if (r.ok) set(await r.json());
+        }
+        await loadHome();
+      };
+      if (action === 'create-tenant') {
+        await adminRequest('/api/horizon/admin/tenants', 'POST', {
+          name: newTenantName, planId: newTenantPlan,
+          adminEmail: newTenantAdminEmail || undefined,
+        });
+        setNewTenantName(''); setNewTenantAdminEmail('');
+        setNotice('Tenant organization created and delegated.');
+      } else if (action === 'tenant-plan' && target) {
+        await adminRequest(`/api/horizon/admin/tenants/${target.id}`, 'PUT',
+          { planId: target.planId || null });
+        setNotice('Tenant plan updated. Entitlements apply immediately.');
+      } else if (action === 'tenant-status' && target) {
+        await adminRequest(`/api/horizon/admin/tenants/${target.id}`, 'PUT',
+          { status: target.status === 'suspended' ? 'active' : 'suspended' });
+        setNotice(target.status === 'suspended' ? 'Tenant reactivated.' : 'Tenant suspended. Launches are blocked.');
+      } else if (action === 'tenant-detail' && target) {
+        const r = await fetch(`/api/horizon/tenants/${target.id}`);
+        if (r.ok) setTenantDetail(await r.json());
+        return;
+      } else if (action === 'add-member' && target) {
+        await adminRequest(`/api/horizon/tenants/${target.id}/members`, 'POST', {
+          email: memberEmail, displayName: memberName,
+          password: memberPassword || undefined, role: memberRole,
+        });
+        setMemberEmail(''); setMemberName(''); setMemberPassword('');
+        setNotice('Person added to this tenant.');
+        const r = await fetch(`/api/horizon/tenants/${target.id}`);
+        if (r.ok) setTenantDetail(await r.json());
+      } else if (action === 'member-role' && target) {
+        await adminRequest(
+          `/api/horizon/tenants/${target.tenantId}/members/${target.userId}`,
+          'PUT', { role: target.role });
+        setNotice('Role updated.');
+      } else if (action === 'member-remove' && target) {
+        await adminRequest(
+          `/api/horizon/tenants/${target.tenantId}/members/${target.userId}`,
+          'DELETE', {});
+        setNotice('Person removed from this tenant.');
+      } else if (action === 'save-prices') {
+        const plans: Record<string, any> = {};
+        for (const [id, label] of Object.entries(priceInputs)) {
+          plans[id] = { priceLabel: label || null };
+        }
+        await adminRequest('/api/horizon/admin/plans', 'PUT', { plans });
+        setNotice('Plan price labels saved. Blank means not set.');
+      } else if (action === 'deployment' && target) {
+        const data = await adminRequest('/api/horizon/admin/deployment', 'PUT',
+          { deploymentMode: target });
+        setNotice(data.envOverride
+          ? 'Saved, but HORIZON_DEPLOYMENT_MODE in the environment overrides this setting.'
+          : `Deployment mode: ${data.deploymentMode}.`);
+      } else if (action === 'provision-retry' && target) {
+        const data = await adminRequest(
+          `/api/horizon/provisioning/${target.kind}/retry`, 'POST',
+          { tenantId: target.tenantId });
+        setNotice(`Provisioning ${target.kind}: ${data.provisioning.status}. ${data.provisioning.detail}`);
+      }
+      await refresh();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'That did not work. Please try again.');
+    }
   };
 
   const authPost = async (path: string, body: unknown) => {
@@ -483,7 +616,7 @@ export default function HorizonApp() {
     if (!res.ok) { setNotice(data.error || 'Could not switch workspace.'); return; }
     setIntegrations(null); setCalendar(null);
     await loadHome();
-    setView('home'); setTab('apps');
+    setView('home'); setTab('home');
   };
   const signOut = async () => {
     await fetch('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
@@ -640,6 +773,52 @@ export default function HorizonApp() {
   const firstName = home.user.displayName.split(' ')[0] || home.user.displayName;
   const initial = (home.user.displayName || home.user.email).charAt(0).toUpperCase();
 
+  const rightPanels = (
+               <div className="hz-panels">
+                <aside className="hz-panel hz-panel-attention">
+                  <div className="hz-panel-head">
+                    <h2>Needs attention</h2>
+                  </div>
+                  {home.needsAttention.length === 0
+                    ? <p className="hz-muted">Nothing needs attention right now.</p>
+                    : <div className="hz-attention-list">{home.needsAttention.map((item, i) => (
+                      <div key={i} className="hz-attention-item">
+                        <span className={`hz-attention-dot hz-attention-${item.severity}`} aria-hidden="true" />
+                        <span>
+                          <strong>{item.title}</strong>
+                          <span className="hz-muted">{item.detail}</span>
+                        </span>
+                      </div>
+                    ))}</div>}
+                </aside>
+
+                <aside className="hz-panel hz-panel-health">
+                  <div className="hz-panel-head">
+                    <h2>Suite health</h2>
+                    <button className="hz-link" onClick={() => setTab('health')}>View Report</button>
+                  </div>
+                  {home.suiteHealth.map((row) => (
+                    <div key={row.label} className="hz-health-row">
+                      <span>{row.label}</span>
+                      <span className="hz-muted">{row.value}</span>
+                    </div>
+                  ))}
+                </aside>
+
+                <aside className="hz-panel hz-panel-infra">
+                  <h2><Server size={17} /> {home.infrastructure.label}</h2>
+                  <p className="hz-muted">{home.infrastructure.detail}</p>
+                  {home.infrastructure.summary && (
+                    <p className="hz-muted">
+                      {home.infrastructure.summary.hostsOnline ?? '—'} of {home.infrastructure.summary.hosts ?? '—'} hosts online
+                      {' · '}{home.infrastructure.summary.vms ?? '—'} VMs
+                      {' · '}{home.infrastructure.summary.containers ?? '—'} containers
+                      {' · '}{home.infrastructure.summary.networks ?? '—'} networks
+                    </p>
+                  )}
+                </aside>
+               </div>
+  );
   const editWorkspace = (adminConfig?.workspaces || [])
     .find((w: any) => w.id === editWorkspaceId)
     || (adminConfig?.workspaces || []).find((w: any) => w.id === home.activeWorkspaceId)
@@ -662,18 +841,25 @@ export default function HorizonApp() {
             onClick={() => setMobileNavOpen(false)}><X size={20} /></button>
         </div>
         <nav className="hz-nav" aria-label="Nova apps">
-          <button className={view === 'home' && tab === 'apps' ? 'hz-nav-item hz-nav-active' : 'hz-nav-item'}
-            title="Home" onClick={() => { setView('home'); setTab('apps'); setMobileNavOpen(false); }}>
-            <Home size={19} /> <span className="hz-nav-label">Home</span>
-          </button>
-          <button className={view === 'home' && tab === 'calendar' ? 'hz-nav-item hz-nav-active' : 'hz-nav-item'}
-            title="Calendar" onClick={() => { setView('home'); setTab('calendar'); setMobileNavOpen(false); }}>
-            <CalendarDays size={19} /> <span className="hz-nav-label">Calendar</span>
-          </button>
-          <button className={view === 'home' && tab === 'integrations' ? 'hz-nav-item hz-nav-active' : 'hz-nav-item'}
-            title="Integrations" onClick={() => { setView('home'); setTab('integrations'); setMobileNavOpen(false); }}>
-            <Plug size={19} /> <span className="hz-nav-label">Integrations</span>
-          </button>
+          {([
+            ['home', 'Home', Home],
+            ['apps', 'Apps', LayoutGrid],
+            ['tenants', 'Workspaces / Tenants', Building2],
+            ['plans', 'Plans & Entitlements', ShieldCheck],
+            ['users', 'Users / Roles', Users],
+            ['provisioning', 'Provisioning', Rocket],
+            ['billing', 'Billing', CreditCard],
+            ['activity', 'Activity', ScrollText],
+            ['calendar', 'Calendar', CalendarDays],
+            ['integrations', 'Integrations', Plug],
+          ] as const).map(([key, label, Icon]) => (
+            <button key={key}
+              className={view === 'home' && tab === key ? 'hz-nav-item hz-nav-active' : 'hz-nav-item'}
+              title={label}
+              onClick={() => { setView('home'); setTab(key); setMobileNavOpen(false); }}>
+              <Icon size={19} /> <span className="hz-nav-label">{label}</span>
+            </button>
+          ))}
           {home.tiles.map((tile) => {
             const Icon = TILE_ICONS[tile.kind] || LayoutGrid;
             return (
@@ -733,7 +919,7 @@ export default function HorizonApp() {
             </button>
             <button type="button" className="hz-icon-button"
               title="Needs attention" aria-label={`${home.needsAttention.length} items need attention`}
-              onClick={() => { setView('home'); setTab('apps'); setOpenMenu(null);
+              onClick={() => { setView('home'); setTab('home'); setOpenMenu(null);
                 setNotice(home.needsAttention.length
                   ? `${home.needsAttention.length} item(s) need attention — see the Needs attention panel.`
                   : 'Nothing needs attention right now.'); }}>
@@ -813,10 +999,13 @@ export default function HorizonApp() {
                           onChange={(e) => setAppInputs((prev) => ({
                             ...prev,
                             [app.kind]: {
+                              ...prev[app.kind],
                               health: prev[app.kind]?.health || '/api/health',
                               launchPath: prev[app.kind]?.launchPath || '',
                               sso: Boolean(prev[app.kind]?.sso),
                               statusPath: prev[app.kind]?.statusPath || '',
+                              embeddable: Boolean(prev[app.kind]?.embeddable),
+                              provisionPath: prev[app.kind]?.provisionPath || '',
                               url: e.target.value,
                             },
                           }))} />
@@ -827,6 +1016,7 @@ export default function HorizonApp() {
                           onChange={(e) => setAppInputs((prev) => ({
                             ...prev,
                             [app.kind]: {
+                              ...prev[app.kind],
                               url: prev[app.kind]?.url || '',
                               launchPath: prev[app.kind]?.launchPath || '',
                               sso: Boolean(prev[app.kind]?.sso),
@@ -842,6 +1032,7 @@ export default function HorizonApp() {
                           onChange={(e) => setAppInputs((prev) => ({
                             ...prev,
                             [app.kind]: {
+                              ...prev[app.kind],
                               url: prev[app.kind]?.url || '',
                               health: prev[app.kind]?.health || '/api/health',
                               sso: Boolean(prev[app.kind]?.sso),
@@ -856,6 +1047,7 @@ export default function HorizonApp() {
                           onChange={(e) => setAppInputs((prev) => ({
                             ...prev,
                             [app.kind]: {
+                              ...prev[app.kind],
                               url: prev[app.kind]?.url || '',
                               health: prev[app.kind]?.health || '/api/health',
                               launchPath: prev[app.kind]?.launchPath || '',
@@ -871,11 +1063,47 @@ export default function HorizonApp() {
                           onChange={(e) => setAppInputs((prev) => ({
                             ...prev,
                             [app.kind]: {
+                              ...prev[app.kind],
                               url: prev[app.kind]?.url || '',
                               health: prev[app.kind]?.health || '/api/health',
                               launchPath: prev[app.kind]?.launchPath || '',
                               sso: Boolean(prev[app.kind]?.sso),
                               statusPath: e.target.value,
+                            },
+                          }))} />
+                      </label>
+                      <label className="hz-field">
+                        <span>{app.name} provision path (cloud auto-provisioning)</span>
+                        <input value={appInputs[app.kind]?.provisionPath || ''}
+                          placeholder="/api/horizon/provision"
+                          onChange={(e) => setAppInputs((prev) => ({
+                            ...prev,
+                            [app.kind]: {
+                              ...prev[app.kind],
+                              url: prev[app.kind]?.url || '',
+                              health: prev[app.kind]?.health || '/api/health',
+                              launchPath: prev[app.kind]?.launchPath || '',
+                              sso: Boolean(prev[app.kind]?.sso),
+                              statusPath: prev[app.kind]?.statusPath || '',
+                              embeddable: Boolean(prev[app.kind]?.embeddable),
+                              provisionPath: e.target.value,
+                            },
+                          }))} />
+                      </label>
+                      <label className="hz-field">
+                        <span>{app.name} opens embedded inside Horizon (app must allow framing)</span>
+                        <input type="checkbox" checked={Boolean(appInputs[app.kind]?.embeddable)}
+                          onChange={(e) => setAppInputs((prev) => ({
+                            ...prev,
+                            [app.kind]: {
+                              ...prev[app.kind],
+                              url: prev[app.kind]?.url || '',
+                              health: prev[app.kind]?.health || '/api/health',
+                              launchPath: prev[app.kind]?.launchPath || '',
+                              sso: Boolean(prev[app.kind]?.sso),
+                              statusPath: prev[app.kind]?.statusPath || '',
+                              provisionPath: prev[app.kind]?.provisionPath || '',
+                              embeddable: e.target.checked,
                             },
                           }))} />
                       </label>
@@ -1108,7 +1336,13 @@ export default function HorizonApp() {
               <label className="hz-field"><span>Open on sign-in</span>
                 <select value={preferences.landingTab || 'apps'}
                   onChange={(e) => void savePreferences({ landingTab: e.target.value })}>
+                  <option value="home">Home</option>
                   <option value="apps">Apps</option>
+                  <option value="tenants">Workspaces / Tenants</option>
+                  <option value="plans">Plans &amp; Entitlements</option>
+                  <option value="users">Users / Roles</option>
+                  <option value="provisioning">Provisioning</option>
+                  <option value="billing">Billing</option>
                   <option value="activity">Activity</option>
                   <option value="health">Health</option>
                   <option value="calendar">Calendar</option>
@@ -1375,17 +1609,454 @@ export default function HorizonApp() {
             <p className="hz-tagline">{home.tagline}</p>
 
             <div className="hz-tabs" role="tablist" aria-label="Horizon sections">
-              {(['apps', 'activity', 'health', 'calendar', 'integrations'] as const).map((t) => (
-                <button key={t} role="tab" aria-selected={tab === t}
-                  className={tab === t ? 'hz-tab hz-tab-active' : 'hz-tab'}
-                  onClick={() => setTab(t)}>
-                  {t === 'apps' ? 'Apps' : t === 'activity' ? 'Activity'
-                    : t === 'health' ? 'Health' : t === 'calendar' ? 'Calendar' : 'Integrations'}
+              {([
+                ['home', 'Home'], ['apps', 'Apps'],
+                ['tenants', 'Workspaces / Tenants'],
+                ['plans', 'Plans & Entitlements'], ['users', 'Users / Roles'],
+                ['provisioning', 'Provisioning'], ['billing', 'Billing'],
+                ['activity', 'Activity'], ['calendar', 'Calendar'],
+                ['integrations', 'Integrations'], ['health', 'Health'],
+              ] as const).map(([key, label]) => (
+                <button key={key} role="tab" aria-selected={tab === key}
+                  className={tab === key ? 'hz-tab hz-tab-active' : 'hz-tab'}
+                  onClick={() => setTab(key)}>
+                  {label}
                 </button>
               ))}
             </div>
 
             {notice && <p className="hz-notice" role="status">{notice}</p>}
+
+            {tab === 'home' && (
+              <section className="hz-home-layout" aria-label="Home">
+                <div className="hz-home-main">
+                  <div className="hz-cards">
+                    <div className="hz-panel hz-card">
+                      <h2><Building2 size={17} /> {home.tenant?.name || home.workspaceName || 'My Workspace'}</h2>
+                      <p className="hz-muted">
+                        {home.tenant?.entitlements?.planName || 'No plan assigned'}
+                        {home.tenant?.entitlements?.priceLabel
+                          ? ` · ${home.tenant.entitlements.priceLabel}` : ' · price not set'}
+                        {' · '}{home.deploymentMode === 'cloud' ? 'Cloud' : 'Self-hosted'}
+                        {home.user.isMaster ? ' · Master administrator' : ''}
+                      </p>
+                      <button className="hz-link" onClick={() => setTab('tenants')}>
+                        Workspaces / Tenants
+                      </button>
+                    </div>
+                    <div className="hz-panel hz-card">
+                      <h2><LayoutGrid size={17} /> Apps</h2>
+                      <p className="hz-muted">
+                        {dashboard
+                          ? `${dashboard.counts.appsEntitled} of ${dashboard.counts.appsTotal} entitled · ${dashboard.counts.appsConfigured} configured · ${dashboard.counts.provisioned} provisioned`
+                          : 'Loading app summary…'}
+                      </p>
+                      <button className="hz-link" onClick={() => setTab('apps')}>Open Apps</button>
+                    </div>
+                    <div className="hz-panel hz-card">
+                      <h2><Users size={17} /> People</h2>
+                      <p className="hz-muted">
+                        {dashboard
+                          ? `${dashboard.counts.members} member(s) · ${dashboard.counts.workspaces} workspace(s) in this tenant`
+                          : 'Loading people summary…'}
+                      </p>
+                      <button className="hz-link" onClick={() => setTab('users')}>Users / Roles</button>
+                    </div>
+                    <div className="hz-panel hz-card">
+                      <h2><CreditCard size={17} /> Billing</h2>
+                      <p className="hz-muted">
+                        Not configured — no payment provider connected, no
+                        invoices. Plan price is not set until the master
+                        administrator sets it.
+                      </p>
+                      <button className="hz-link" onClick={() => setTab('billing')}>Billing</button>
+                    </div>
+                  </div>
+                  <div className="hz-panel" style={{ marginTop: 22 }}>
+                    <h2>Quick launch</h2>
+                    <div className="hz-quick">
+                      {home.tiles.map((tile) => {
+                        const Icon = TILE_ICONS[tile.kind] || LayoutGrid;
+                        return (
+                          <button key={tile.kind} type="button" className="hz-quick-item"
+                            onClick={() => void launch(tile)}>
+                            <span className={`hz-tile-icon hz-tile-icon-${tile.kind}`}>
+                              <Icon size={20} />
+                            </span>
+                            <span>{tile.name}{tile.locked ? ' (locked)' : ''}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="hz-muted">
+                      Apps open inside Horizon where embedding is allowed;
+                      first launch in cloud mode provisions your tenant
+                      workspace for that app automatically.
+                    </p>
+                  </div>
+                  <div className="hz-panel" style={{ marginTop: 22 }}>
+                    <h2>Recent audit activity</h2>
+                    {!dashboard || dashboard.recentAudit.length === 0
+                      ? <p className="hz-muted">No audit entries yet. Launches and changes will appear here.</p>
+                      : dashboard.recentAudit.map((entry: any) => (
+                        <div key={entry.id} className="hz-health-row">
+                          <span>{entry.action}
+                            <span className="hz-muted"> {entry.detail}</span></span>
+                          <span className="hz-muted">{new Date(entry.at).toLocaleString()}</span>
+                        </div>
+                      ))}
+                    <button className="hz-link" onClick={() => setTab('activity')}>
+                      Full Activity &amp; audit log
+                    </button>
+                  </div>
+                </div>
+                {rightPanels}
+              </section>
+            )}
+
+            {tab === 'app' && embeddedApp && (
+              <section className="hz-panel hz-embed-shell" aria-label={embeddedApp.name}>
+                <div className="hz-panel-head">
+                  <h2>{embeddedApp.name}</h2>
+                  <span className="hz-security-actions">
+                    <button className="hz-link" onClick={() => setTab('apps')}>
+                      ← Back to Apps
+                    </button>
+                    <button className="hz-link"
+                      onClick={() => window.open(embeddedApp.url, '_blank', 'noopener')}>
+                      Open full window
+                    </button>
+                  </span>
+                </div>
+                <p className="hz-muted">
+                  {embeddedApp.note}{' '}
+                  Provisioning: {String(embeddedApp.provisioning?.status || '').replaceAll('_', ' ')}
+                  {embeddedApp.provisioning?.detail ? ` — ${embeddedApp.provisioning.detail}` : ''}{' '}
+                  SSO handoff: {embeddedApp.handoff?.configured
+                    ? `token issued for this tenant (expires ${new Date(embeddedApp.handoff.expiresAt).toLocaleTimeString()})`
+                    : `not configured — ${embeddedApp.handoff?.reason || ''}`}
+                </p>
+                {embeddedApp.embed?.allowed ? (
+                  <iframe title={embeddedApp.name} src={embeddedApp.embed.url}
+                    className="hz-embed-frame"
+                    sandbox="allow-scripts allow-forms allow-same-origin allow-popups" />
+                ) : (
+                  <div className="hz-embed-fallback">
+                    <p>
+                      {embeddedApp.name} is not marked embeddable yet, so it
+                      cannot open inside this window. The master
+                      administrator can mark it embeddable in Settings once
+                      the app allows framing.
+                    </p>
+                    <button className="hz-primary hz-primary-inline"
+                      onClick={() => window.open(embeddedApp.url, '_blank', 'noopener')}>
+                      Open {embeddedApp.name}
+                    </button>
+                  </div>
+                )}
+              </section>
+            )}
+
+            {tab === 'tenants' && (
+              <section aria-label="Workspaces and tenants">
+                <div className="hz-panel hz-wide">
+                  <h2><Building2 size={18} /> Workspaces / Tenants</h2>
+                  <p className="hz-muted">
+                    The master administrator delegates tenant organizations;
+                    each tenant is isolated — its people, workspaces,
+                    calendar, and audit log are invisible to other tenants.
+                    Deployment: {tenantsData?.deploymentMode || home.deploymentMode}
+                    {home.user.isMaster ? ' · You are the master administrator.' : ''}
+                  </p>
+                  {!tenantsData
+                    ? <p className="hz-muted">Loading tenants…</p>
+                    : tenantsData.tenants.map((tenant: any) => (
+                      <div key={tenant.id} className="hz-health-row">
+                        <span>
+                          <strong>{tenant.name}</strong>
+                          <span className="hz-muted">
+                            {' · '}{tenant.entitlements.planName}
+                            {tenant.entitlements.priceLabel ? ` · ${tenant.entitlements.priceLabel}` : ' · price not set'}
+                            {' · '}{tenant.status} · {tenant.memberCount} member(s)
+                            {' · '}{tenant.workspaceCount} workspace(s)
+                            {tenant.role ? ` · your role: ${tenant.role}` : ''}
+                          </span>
+                        </span>
+                        <span className="hz-security-actions">
+                          <button className="hz-link"
+                            onClick={() => void depthAction('tenant-detail', tenant)}>
+                            People &amp; workspaces
+                          </button>
+                          {home.user.isMaster && (
+                            <>
+                              <select aria-label={`Plan for ${tenant.name}`}
+                                value={tenant.planId || ''}
+                                onChange={(e) => void depthAction('tenant-plan',
+                                  { id: tenant.id, planId: e.target.value })}>
+                                <option value="">No plan (unrestricted)</option>
+                                <option value="free">Free</option>
+                                <option value="premium">Premium</option>
+                                <option value="enterprise">Enterprise</option>
+                              </select>
+                              <button className="hz-link"
+                                onClick={() => void depthAction('tenant-status', tenant)}>
+                                {tenant.status === 'suspended' ? 'Reactivate' : 'Suspend'}
+                              </button>
+                            </>
+                          )}
+                        </span>
+                      </div>
+                    ))}
+                  {home.user.isMaster && (
+                    <>
+                      <h3>Delegate a new tenant organization</h3>
+                      <label className="hz-field"><span>Tenant name</span>
+                        <input value={newTenantName} placeholder="e.g. Acme Dental"
+                          onChange={(e) => setNewTenantName(e.target.value)} /></label>
+                      <label className="hz-field"><span>Plan</span>
+                        <select value={newTenantPlan}
+                          onChange={(e) => setNewTenantPlan(e.target.value)}>
+                          <option value="free">Free</option>
+                          <option value="premium">Premium</option>
+                          <option value="enterprise">Enterprise</option>
+                        </select></label>
+                      <label className="hz-field">
+                        <span>Tenant admin email (existing Horizon account, optional)</span>
+                        <input value={newTenantAdminEmail} autoComplete="off"
+                          onChange={(e) => setNewTenantAdminEmail(e.target.value)} /></label>
+                      <div className="hz-security-actions">
+                        <button className="hz-primary hz-primary-inline"
+                          onClick={() => void depthAction('create-tenant')}>
+                          Create tenant
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+                {tenantDetail && (
+                  <div className="hz-panel hz-wide" style={{ marginTop: 22 }}>
+                    <h2>{tenantDetail.tenant.name} — people &amp; workspaces</h2>
+                    {tenantDetail.members.length === 0
+                      ? <p className="hz-muted">No members yet (the master administrator reaches every tenant).</p>
+                      : tenantDetail.members.map((member: any) => (
+                        <div key={member.id} className="hz-health-row">
+                          <span>{member.displayName} · {member.email}</span>
+                          <span className="hz-muted">{member.role}{member.disabled ? ' · disabled' : ''}</span>
+                        </div>
+                      ))}
+                    <h3>Workspaces</h3>
+                    {tenantDetail.workspaces.length === 0
+                      ? <p className="hz-muted">No workspaces yet. Create one in Settings, or launch an entitled app in cloud mode to auto-provision one.</p>
+                      : tenantDetail.workspaces.map((w: any) => (
+                        <div key={w.id} className="hz-health-row">
+                          <span>{w.name}</span>
+                          <span className="hz-muted">{w.memberCount} member(s)</span>
+                        </div>
+                      ))}
+                    {(home.user.isMaster || tenantDetail.tenant.role === 'tenant_admin') && (
+                      <>
+                        <h3>Add a person to this tenant</h3>
+                        <label className="hz-field"><span>Email</span>
+                          <input value={memberEmail} autoComplete="off"
+                            onChange={(e) => setMemberEmail(e.target.value)} /></label>
+                        <label className="hz-field"><span>Name (new person)</span>
+                          <input value={memberName} autoComplete="off"
+                            onChange={(e) => setMemberName(e.target.value)} /></label>
+                        <label className="hz-field">
+                          <span>Temporary password (new person; blank = existing account)</span>
+                          <input type="password" value={memberPassword} autoComplete="new-password"
+                            onChange={(e) => setMemberPassword(e.target.value)} /></label>
+                        <label className="hz-field"><span>Tenant role</span>
+                          <select value={memberRole}
+                            onChange={(e) => setMemberRole(e.target.value)}>
+                            <option value="member">Member</option>
+                            <option value="tenant_admin">Tenant admin</option>
+                            <option value="viewer">Viewer</option>
+                          </select></label>
+                        <div className="hz-security-actions">
+                          <button className="hz-primary hz-primary-inline"
+                            onClick={() => void depthAction('add-member', tenantDetail.tenant)}>
+                            Add to tenant
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {tab === 'plans' && (
+              <section aria-label="Plans and entitlements">
+                <div className="hz-integration-grid">
+                  {!plansData
+                    ? <div className="hz-panel"><p className="hz-muted">Loading plans…</p></div>
+                    : Object.values(plansData.plans).map((plan: any) => (
+                      <div key={plan.id} className="hz-panel hz-integration">
+                        <h2>{plan.name}
+                          {plansData.entitlements?.planId === plan.id ? ' · your tenant' : ''}</h2>
+                        <p className="hz-muted">{plan.description}</p>
+                        <p><strong>{plan.priceLabel || 'Price not set'}</strong></p>
+                        <p className="hz-muted">
+                          Apps: {Object.entries(plan.apps)
+                            .filter(([, on]) => on).map(([kind]) => kind).join(', ') || 'none'}
+                        </p>
+                        <p className="hz-muted">
+                          Features: {Object.entries(plan.features)
+                            .filter(([, on]) => on).map(([key]) => key).join(', ') || 'none'}
+                          {' · '}Seats: {plan.limits.seats ?? 'unlimited'}
+                          {' · '}Workspaces: {plan.limits.workspaces ?? 'unlimited'}
+                        </p>
+                        {home.user.isMaster && (
+                          <label className="hz-field">
+                            <span>Price label (blank = not set; never invented)</span>
+                            <input defaultValue={plan.priceLabel || ''}
+                              placeholder="e.g. Ask us"
+                              onChange={(e) => setPriceInputs((prev) => ({
+                                ...prev, [plan.id]: e.target.value }))} />
+                          </label>
+                        )}
+                      </div>
+                    ))}
+                </div>
+                <div className="hz-panel hz-wide" style={{ marginTop: 22 }}>
+                  <h2>Your entitlements</h2>
+                  {plansData?.entitlements ? (
+                    <p className="hz-muted">
+                      {plansData.entitlements.planName}
+                      {plansData.entitlements.unrestricted
+                        ? ' — no plan assigned yet, so nothing is gated. The master administrator assigns a plan in Workspaces / Tenants.'
+                        : ` — apps outside this plan are locked in the launcher and cannot be launched.`}
+                    </p>
+                  ) : <p className="hz-muted">Loading…</p>}
+                  {home.user.isMaster && (
+                    <div className="hz-security-actions">
+                      <button className="hz-primary hz-primary-inline"
+                        onClick={() => void depthAction('save-prices')}>
+                        Save price labels
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </section>
+            )}
+
+            {tab === 'users' && (
+              <section className="hz-panel hz-wide" aria-label="Users and roles">
+                <h2><Users size={18} /> Users / Roles</h2>
+                <p className="hz-muted">
+                  Master administrator delegates tenants; a tenant admin
+                  manages only their own tenant's people. Roles:
+                  master_admin, tenant_admin, member, viewer.
+                </p>
+                {!usersRoles
+                  ? <p className="hz-muted">Loading people…</p>
+                  : usersRoles.users.map((person: any) => (
+                    <div key={person.id} className="hz-health-row">
+                      <span>{person.displayName} · {person.email}</span>
+                      <span className="hz-muted">
+                        {person.tenantRole || person.globalRole}
+                        {person.disabled ? ' · disabled' : ''}
+                        {person.totpEnabled ? ' · 2FA on' : ''}
+                      </span>
+                      {usersRoles.canManage && person.tenantRole
+                        && person.tenantRole !== 'master_admin' && (
+                        <span className="hz-security-actions">
+                          <select aria-label={`Role for ${person.email}`}
+                            value={person.tenantRole}
+                            onChange={(e) => void depthAction('member-role', {
+                              tenantId: usersRoles.tenantId,
+                              userId: person.id, role: e.target.value })}>
+                            <option value="tenant_admin">Tenant admin</option>
+                            <option value="member">Member</option>
+                            <option value="viewer">Viewer</option>
+                          </select>
+                          <button className="hz-link"
+                            onClick={() => void depthAction('member-remove', {
+                              tenantId: usersRoles.tenantId, userId: person.id })}>
+                            Remove
+                          </button>
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                <p className="hz-muted">
+                  Add people in Workspaces / Tenants → People &amp; workspaces,
+                  or globally in Settings → People (master only).
+                </p>
+              </section>
+            )}
+
+            {tab === 'provisioning' && (
+              <section className="hz-panel hz-wide" aria-label="Provisioning">
+                <h2><Rocket size={18} /> Provisioning</h2>
+                <p className="hz-muted">
+                  {provisioning?.deploymentMode === 'cloud'
+                    ? 'Cloud mode: first launch of an entitled app auto-provisions the tenant workspace for that app and calls the app provisioning endpoint when configured.'
+                    : 'Self-hosted mode: auto-provisioning is cloud-only and cannot run here. Apps still launch; workspaces are created manually.'}
+                </p>
+                {home.user.isMaster && (
+                  <div className="hz-security-actions">
+                    <button className="hz-primary hz-primary-inline"
+                      onClick={() => void depthAction('deployment', 'cloud')}>
+                      Set cloud mode
+                    </button>
+                    <button className="hz-primary hz-primary-inline"
+                      onClick={() => void depthAction('deployment', 'self-hosted')}>
+                      Set self-hosted mode
+                    </button>
+                  </div>
+                )}
+                {!provisioning
+                  ? <p className="hz-muted">Loading provisioning…</p>
+                  : provisioning.apps.map((app: any) => (
+                    <div key={app.kind} className="hz-health-row">
+                      <span>{app.name}
+                        <span className="hz-muted"> {app.detail}</span></span>
+                      <span className="hz-muted">
+                        {app.entitled ? 'entitled' : 'not in plan'}
+                        {' · '}{app.configured ? 'configured' : 'not configured'}
+                        {' · '}{String(app.status).replaceAll('_', ' ')}
+                      </span>
+                      {provisioning.deploymentMode === 'cloud' && app.entitled
+                        && app.status !== 'provisioned' && (
+                        <button className="hz-link"
+                          onClick={() => void depthAction('provision-retry', {
+                            kind: app.kind, tenantId: provisioning.tenantId })}>
+                          Provision / retry
+                        </button>
+                      )}
+                    </div>
+                  ))}
+              </section>
+            )}
+
+            {tab === 'billing' && (
+              <section className="hz-panel hz-wide" aria-label="Billing">
+                <h2><CreditCard size={18} /> Billing</h2>
+                {!billing
+                  ? <p className="hz-muted">Loading billing…</p>
+                  : (
+                    <>
+                      <div className="hz-health-row"><span>Status</span>
+                        <span className="hz-muted">Not configured</span></div>
+                      <div className="hz-health-row"><span>Tenant</span>
+                        <span className="hz-muted">{billing.tenantName}</span></div>
+                      <div className="hz-health-row"><span>Plan</span>
+                        <span className="hz-muted">{billing.planName}</span></div>
+                      <div className="hz-health-row"><span>Price</span>
+                        <span className="hz-muted">{billing.priceLabel || 'Not set'}</span></div>
+                      <div className="hz-health-row"><span>Seats</span>
+                        <span className="hz-muted">
+                          {billing.seatsUsed}{billing.seatsLimit ? ` of ${billing.seatsLimit}` : ' (unlimited)'}
+                        </span></div>
+                      <div className="hz-health-row"><span>Invoices</span>
+                        <span className="hz-muted">None — billing is not configured yet.</span></div>
+                      <p className="hz-muted">{billing.detail}</p>
+                    </>
+                  )}
+              </section>
+            )}
 
             {tab === 'apps' && (
               <section className="hz-home-layout" aria-label="Apps">
@@ -1393,13 +2064,19 @@ export default function HorizonApp() {
                 {visibleTiles.map((tile) => {
                   const Icon = TILE_ICONS[tile.kind] || LayoutGrid;
                   return (
-                    <button key={tile.kind} className="hz-tile" onClick={() => { setMobileNavOpen(false); void launch(tile); }}>
+                    <button key={tile.kind} className={`hz-tile${tile.locked ? ' hz-tile-locked' : ''}`} onClick={() => { setMobileNavOpen(false); void launch(tile); }}>
                       <span className={`hz-tile-icon hz-tile-icon-${tile.kind}`}><Icon size={26} /></span>
                       <span className="hz-tile-text">
-                        <span className="hz-tile-name">{tile.name}</span>
+                        <span className="hz-tile-name">{tile.name}{tile.locked ? <> <Lock size={15} /></> : ''}</span>
                         <span className="hz-tile-detail">
                           <span className={`hz-status-dot hz-status-${tile.status}`} aria-hidden="true" />
-                          {tile.detail}
+                          {tile.locked
+                            ? `Not in the ${tile.planName || 'current'} plan — view Plans & Entitlements`
+                            : tile.detail}
+                          {!tile.locked && tile.provisionState
+                            && tile.provisionState !== 'provisioned'
+                            && tile.provisionState !== 'not_available_self_hosted'
+                            ? ` · provisioning ${tile.provisionState.replaceAll('_', ' ')}` : ''}
                           {typeof tile.attention === 'number' && tile.attention > 0
                             ? ` · ${tile.attention} needing attention` : ''}
                           {tile.history && tile.history.checks >= 2
@@ -1415,50 +2092,7 @@ export default function HorizonApp() {
                 )}
                </div>
 
-               <div className="hz-panels">
-                <aside className="hz-panel hz-panel-attention">
-                  <div className="hz-panel-head">
-                    <h2>Needs attention</h2>
-                  </div>
-                  {home.needsAttention.length === 0
-                    ? <p className="hz-muted">Nothing needs attention right now.</p>
-                    : <div className="hz-attention-list">{home.needsAttention.map((item, i) => (
-                      <div key={i} className="hz-attention-item">
-                        <span className={`hz-attention-dot hz-attention-${item.severity}`} aria-hidden="true" />
-                        <span>
-                          <strong>{item.title}</strong>
-                          <span className="hz-muted">{item.detail}</span>
-                        </span>
-                      </div>
-                    ))}</div>}
-                </aside>
-
-                <aside className="hz-panel hz-panel-health">
-                  <div className="hz-panel-head">
-                    <h2>Suite health</h2>
-                    <button className="hz-link" onClick={() => setTab('health')}>View Report</button>
-                  </div>
-                  {home.suiteHealth.map((row) => (
-                    <div key={row.label} className="hz-health-row">
-                      <span>{row.label}</span>
-                      <span className="hz-muted">{row.value}</span>
-                    </div>
-                  ))}
-                </aside>
-
-                <aside className="hz-panel hz-panel-infra">
-                  <h2><Server size={17} /> {home.infrastructure.label}</h2>
-                  <p className="hz-muted">{home.infrastructure.detail}</p>
-                  {home.infrastructure.summary && (
-                    <p className="hz-muted">
-                      {home.infrastructure.summary.hostsOnline ?? '—'} of {home.infrastructure.summary.hosts ?? '—'} hosts online
-                      {' · '}{home.infrastructure.summary.vms ?? '—'} VMs
-                      {' · '}{home.infrastructure.summary.containers ?? '—'} containers
-                      {' · '}{home.infrastructure.summary.networks ?? '—'} networks
-                    </p>
-                  )}
-                </aside>
-               </div>
+               {rightPanels}
               </section>
             )}
 
@@ -1469,10 +2103,26 @@ export default function HorizonApp() {
                   ? <p className="hz-muted">Loading activity…</p>
                   : activity.length === 0
                   ? <p className="hz-muted">No activity recorded yet.</p>
-                  : activity.slice(0, 25).map((event, i) => (
+                  : activity.slice(0, 25).map((event: any, i) => (
                     <div key={i} className="hz-health-row">
-                      <span>{event.action || event.type || 'Event'}</span>
-                      <span className="hz-muted">{event.resource || ''} {event.created_at ? `· ${new Date(event.created_at).toLocaleString()}` : ''}</span>
+                      <span>{event.title || event.action || 'Event'}
+                        <span className="hz-muted"> {event.detail || ''}</span></span>
+                      <span className="hz-muted">{event.kind || ''} {event.createdAt ? `· ${new Date(event.createdAt).toLocaleString()}` : ''}</span>
+                    </div>
+                  ))}
+                <h3>Audit log</h3>
+                <p className="hz-muted">
+                  Tenant-scoped audit trail: launches, provisioning, plan
+                  and people changes. Master sees all; a tenant admin sees
+                  only their tenant (when the plan includes the audit log).
+                </p>
+                {auditEntries.length === 0
+                  ? <p className="hz-muted">No audit entries visible yet.</p>
+                  : auditEntries.slice(0, 50).map((entry: any) => (
+                    <div key={entry.id} className="hz-health-row">
+                      <span>{entry.action}
+                        <span className="hz-muted"> {entry.detail} · {entry.actorEmail || ''}</span></span>
+                      <span className="hz-muted">{new Date(entry.at).toLocaleString()}</span>
                     </div>
                   ))}
               </section>
@@ -1647,17 +2297,17 @@ export default function HorizonApp() {
         )}
       </main>
       <nav className="hz-bottom-nav" aria-label="Mobile">
-        <button type="button" className={view === 'home' && tab === 'apps' ? 'hz-bottom-item hz-bottom-active' : 'hz-bottom-item'}
-          onClick={() => { setView('home'); setTab('apps'); setMobileNavOpen(false); }}>
+        <button type="button" className={view === 'home' && tab === 'home' ? 'hz-bottom-item hz-bottom-active' : 'hz-bottom-item'}
+          onClick={() => { setView('home'); setTab('home'); setMobileNavOpen(false); }}>
           <Home size={21} /><span>Home</span>
         </button>
         <button type="button" className={view === 'home' && tab === 'calendar' ? 'hz-bottom-item hz-bottom-active' : 'hz-bottom-item'}
           onClick={() => { setView('home'); setTab('calendar'); setMobileNavOpen(false); }}>
           <CalendarDays size={21} /><span>Calendar</span>
         </button>
-        <button type="button" className={view === 'home' && tab === 'integrations' ? 'hz-bottom-item hz-bottom-active' : 'hz-bottom-item'}
-          onClick={() => { setView('home'); setTab('integrations'); setMobileNavOpen(false); }}>
-          <Plug size={21} /><span>Apps</span>
+        <button type="button" className={view === 'home' && tab === 'apps' ? 'hz-bottom-item hz-bottom-active' : 'hz-bottom-item'}
+          onClick={() => { setView('home'); setTab('apps'); setMobileNavOpen(false); }}>
+          <LayoutGrid size={21} /><span>Apps</span>
         </button>
         <button type="button" className={view === 'settings' ? 'hz-bottom-item hz-bottom-active' : 'hz-bottom-item'}
           onClick={() => { setView('settings'); setMobileNavOpen(false); }}>

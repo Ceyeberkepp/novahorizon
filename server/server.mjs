@@ -27,8 +27,13 @@ import {
   HISTORY_SETTING_KEY, alertPayload, appendHistory, createMonitor,
   historyEntry, signWebhookBody, summarizeHistory,
 } from './monitor.mjs';
+import {
+  PLAN_IDS, TENANT_ROLES, appEntitled, canAdminTenant, cleanTenant,
+  effectivePlans, entitlementsFor, isMaster, launchDecision, slugify,
+  tenantRoleOf, visibleTenants,
+} from './tenancy.mjs';
 
-export const VERSION = '0.10.5';
+export const VERSION = '0.11.0';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -128,6 +133,7 @@ function publicUser(u) {
     totpEnabled: Boolean(u.totpEnabled),
     mustChangePassword: Boolean(u.mustChangePassword),
     disabled: Boolean(u.disabled),
+    isMaster: isMaster(u),
   };
 }
 
@@ -286,6 +292,14 @@ export async function createHorizonServer(options = {}) {
       // never returned to the browser); only its presence is reported.
       statusPath: env[`${key}_STATUS_PATH`] || '',
       statusTokenConfigured: Boolean(env[`${key}_STATUS_TOKEN`]),
+      // Embedded launch: only when the operator marks the app as
+      // frame-embeddable (the app must also allow framing itself).
+      embeddable: env[`${key}_EMBEDDABLE`] === '1'
+        || env[`${key}_EMBEDDABLE`] === 'true',
+      // Cloud provisioning endpoint on the app (path), called on
+      // first launch to create the tenant workspace inside the app.
+      provisionPath: env[`${key}_PROVISION_PATH`] || '',
+      ssoSecretConfigured: Boolean(env[`${key}_SSO_SECRET`]),
     };
   };
 
@@ -302,6 +316,9 @@ export async function createHorizonServer(options = {}) {
           sso: Boolean(saved[kind].sso),
           statusPath: saved[kind].statusPath || '',
           statusTokenConfigured: Boolean(env[`HORIZON_APP_${kind.toUpperCase()}_STATUS_TOKEN`]),
+          embeddable: Boolean(saved[kind].embeddable),
+          provisionPath: saved[kind].provisionPath || '',
+          ssoSecretConfigured: Boolean(env[`HORIZON_APP_${kind.toUpperCase()}_SSO_SECRET`]),
           source: saved[kind].url ? 'settings' : 'not-configured',
         };
       } else {
@@ -348,6 +365,7 @@ export async function createHorizonServer(options = {}) {
         description: String(w.description || '').slice(0, 400),
         createdAt: w.createdAt || null,
         memberIds: Array.isArray(w.memberIds) ? w.memberIds.map(String) : [],
+        tenantId: String(w.tenantId || 'default'),
         appAccess: cleanAppAccess(w.appAccess),
         userAppAccess: cleanUserAppAccess(w.userAppAccess),
       }));
@@ -357,7 +375,8 @@ export async function createHorizonServer(options = {}) {
     const initial = [{
       id: 'default', name: legacyName || 'My Workspace',
       description: '', createdAt: new Date().toISOString(),
-      memberIds: users.map((u) => u.id), appAccess: {}, userAppAccess: {},
+      memberIds: users.map((u) => u.id), tenantId: 'default',
+      appAccess: {}, userAppAccess: {},
     }];
     await store.setSetting('workspaces', initial);
     return initial;
@@ -367,11 +386,19 @@ export async function createHorizonServer(options = {}) {
     if (list[0]) await store.setSetting('workspaceName', list[0].name);
     return list;
   }
-  const visibleWorkspaces = (list, user) => (user.role === 'admin'
-    ? list : list.filter((w) => w.memberIds.includes(user.id)));
+  const visibleWorkspaces = (list, user, tenants = null) => {
+    if (isMaster(user)) return list;
+    // Tenant isolation: workspace membership alone is not enough —
+    // the user must also belong to the workspace's tenant.
+    const tenantIds = tenants
+      ? new Set(visibleTenants(tenants, user).map((t) => t.id)) : null;
+    return list.filter((w) => w.memberIds.includes(user.id)
+      && (!tenantIds || tenantIds.has(w.tenantId || 'default')));
+  };
   async function activeWorkspace(user, requestedId = null) {
     const list = await loadWorkspaces();
-    const visible = visibleWorkspaces(list, user);
+    const { tenants } = await loadTenancy();
+    const visible = visibleWorkspaces(list, user, tenants);
     const prefs = (await store.getSetting('activeWorkspaceByUser')) || {};
     const wanted = requestedId || prefs[user.id];
     const active = visible.find((w) => w.id === wanted) || visible[0] || null;
@@ -388,6 +415,7 @@ export async function createHorizonServer(options = {}) {
   };
   const publicWorkspace = (w, user) => ({
     id: w.id, name: w.name, description: w.description,
+    tenantId: w.tenantId || 'default',
     createdAt: w.createdAt, memberIds: w.memberIds,
     memberCount: w.memberIds.length,
     appAccess: Object.fromEntries(SUITE_APPS.map(([kind]) => [
@@ -398,7 +426,7 @@ export async function createHorizonServer(options = {}) {
   });
   const DEFAULT_PREFERENCES = {
     theme: 'system', density: 'comfortable', sidebarCollapsed: false,
-    landingTab: 'apps', timezone: '', reduceMotion: false,
+    landingTab: 'home', timezone: '', reduceMotion: false,
   };
   async function preferencesFor(user) {
     const all = (await store.getSetting('userPreferences')) || {};
@@ -407,6 +435,172 @@ export async function createHorizonServer(options = {}) {
   async function loadCalendarEvents() {
     const saved = await store.getSetting('calendarEvents');
     return Array.isArray(saved) ? saved : [];
+  }
+
+  // --- Multi-tenancy (v0.11). Master admin (existing admin role)
+  // delegates tenant organizations; tenant isolation is enforced
+  // server-side on every tenant/workspace/calendar/audit read.
+  const ALL_KINDS = SUITE_APPS.map(([k]) => k);
+  async function deploymentMode() {
+    const fromEnv = String(env.HORIZON_DEPLOYMENT_MODE || '').toLowerCase();
+    if (fromEnv === 'cloud' || fromEnv === 'self-hosted') return fromEnv;
+    const saved = await store.getSetting('deploymentMode');
+    return saved === 'cloud' ? 'cloud' : 'self-hosted';
+  }
+  async function loadTenancy() {
+    const plans = effectivePlans(await store.getSetting('plans'), ALL_KINDS);
+    const saved = await store.getSetting('tenants');
+    let tenants = Array.isArray(saved)
+      ? saved.map((t) => cleanTenant(t, ALL_KINDS)).filter(Boolean) : [];
+    if (!tenants.some((t) => t.id === 'default')) {
+      // Upgrade path: pre-v0.11 workspaces/users join a legacy
+      // default tenant with no plan assigned (unrestricted until a
+      // master admin assigns one — nobody loses apps on upgrade).
+      const users = await store.listUsers();
+      const legacyName = await workspaceNameFor(users[0] || null);
+      tenants = [{
+        id: 'default', name: legacyName || 'Default tenant',
+        slug: 'default', planId: null, status: 'active',
+        memberRoles: Object.fromEntries(users
+          .filter((u) => !isMaster(u)).map((u) => [u.id, 'member'])),
+        appOverrides: {}, createdAt: new Date().toISOString(),
+        createdBy: null,
+      }, ...tenants];
+      await store.setSetting('tenants', tenants);
+    }
+    return { tenants, plans, deployment: await deploymentMode() };
+  }
+  const saveTenants = (tenants) => store.setSetting('tenants', tenants);
+  async function loadProvisioning() {
+    const saved = await store.getSetting('provisioning');
+    return Array.isArray(saved) ? saved : [];
+  }
+  // Tenant-scoped audit log (separate from the legacy activity feed,
+  // which has no tenant column). Capped; newest kept.
+  async function audit(user, tenantId, action, detail = '') {
+    const rows = (await store.getSetting('auditLog')) || [];
+    rows.push({
+      id: newId(), at: new Date().toISOString(),
+      actorId: user?.id || null, actorEmail: user?.email || null,
+      tenantId: tenantId || null, action, detail: String(detail).slice(0, 400),
+    });
+    await store.setSetting('auditLog', rows.slice(-1000));
+  }
+  const publicTenant = (tenant, plans, user, workspaces = []) => {
+    const ent = entitlementsFor(tenant, plans, ALL_KINDS);
+    return {
+      id: tenant.id, name: tenant.name, slug: tenant.slug,
+      planId: tenant.planId, status: tenant.status,
+      createdAt: tenant.createdAt,
+      role: tenantRoleOf(tenant, user),
+      memberCount: Object.keys(tenant.memberRoles || {}).length,
+      workspaceCount: workspaces
+        .filter((w) => (w.tenantId || 'default') === tenant.id).length,
+      appOverrides: tenant.appOverrides || {},
+      entitlements: ent,
+    };
+  };
+  // SSO handoff token (HS256 JWT) signed with the per-app shared
+  // secret from the environment only. No secret -> no token, said
+  // plainly; Horizon never mints an unverifiable token.
+  const usedJtis = new Map(); // jti -> exp ms (single-use verify)
+  function mintHandoff(user, tenant, workspace, kind) {
+    const appSecret = env[`HORIZON_APP_${kind.toUpperCase()}_SSO_SECRET`] || '';
+    if (!appSecret) return null;
+    const now = Math.floor(Date.now() / 1000);
+    const header = b64url(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+    const claims = {
+      iss: 'nova-horizon', aud: kind, sub: user.id,
+      email: user.email, name: user.displayName,
+      tenantId: tenant?.id || null, tenantSlug: tenant?.slug || null,
+      workspaceId: workspace?.id || null,
+      role: tenantRoleOf(tenant, user) || user.role,
+      iat: now, exp: now + 300, jti: newId(),
+    };
+    const body = b64url(JSON.stringify(claims));
+    const sig = b64url(createHmac('sha256', appSecret)
+      .update(`${header}.${body}`).digest());
+    return { token: `${header}.${body}.${sig}`, claims };
+  }
+  // Auto-provision on first launch (cloud only): create the tenant's
+  // Horizon workspace for this app, then call the app's provisioning
+  // endpoint if one is configured. States stay honest: no endpoint
+  // -> not_configured (workspace exists, app-side pending setup);
+  // endpoint error -> failed with the real detail.
+  async function ensureProvisioned(user, tenant, kind, config) {
+    const mode = await deploymentMode();
+    const records = await loadProvisioning();
+    let record = records.find(
+      (r) => r.tenantId === tenant.id && r.kind === kind);
+    if (mode !== 'cloud') {
+      return record || {
+        tenantId: tenant.id, kind, status: 'not_available_self_hosted',
+        detail: 'Auto-provisioning is cloud-only; this is a self-hosted Horizon instance.',
+        workspaceId: null, updatedAt: null,
+      };
+    }
+    if (record?.status === 'provisioned') return record;
+    const workspaces = await loadWorkspaces();
+    let workspace = record?.workspaceId
+      ? workspaces.find((w) => w.id === record.workspaceId) : null;
+    if (!workspace) {
+      const appName = SUITE_APPS.find(([k]) => k === kind)?.[1] || kind;
+      workspace = {
+        id: newId(), name: `${tenant.name} — ${appName}`,
+        description: `Auto-provisioned ${appName} workspace for ${tenant.name}.`,
+        createdAt: new Date().toISOString(), tenantId: tenant.id,
+        memberIds: [...new Set([user.id,
+          ...Object.keys(tenant.memberRoles || {})])],
+        appAccess: Object.fromEntries(ALL_KINDS.map((k) => [k, k === kind])),
+        userAppAccess: {},
+      };
+      workspaces.push(workspace);
+      await saveWorkspaces(workspaces);
+    }
+    const cfg = config[kind];
+    let status; let detail;
+    if (!cfg.url || !cfg.provisionPath) {
+      status = 'not_configured';
+      detail = 'Horizon workspace created. The app provisioning endpoint is not configured yet (set its provision path in Settings), so app-side setup is pending.';
+    } else {
+      try {
+        const appSecret = env[`HORIZON_APP_${kind.toUpperCase()}_SSO_SECRET`] || '';
+        const res = await fetchImpl(new URL(cfg.provisionPath, cfg.url), {
+          method: 'POST',
+          headers: { 'content-type': 'application/json',
+            ...(appSecret ? { authorization: `Bearer ${appSecret}` } : {}) },
+          body: JSON.stringify({
+            app: kind, workspaceId: workspace.id,
+            tenant: { id: tenant.id, name: tenant.name, slug: tenant.slug },
+            requestedBy: { id: user.id, email: user.email },
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (res.ok) {
+          status = 'provisioned';
+          detail = 'App confirmed the tenant workspace.';
+        } else {
+          status = 'failed';
+          detail = `App provisioning endpoint answered HTTP ${res.status}. Retry from Provisioning.`;
+        }
+      } catch (error) {
+        status = 'failed';
+        detail = `App provisioning endpoint unreachable: ${error.message}. Retry from Provisioning.`;
+      }
+    }
+    record = {
+      id: record?.id || newId(), tenantId: tenant.id, kind, status,
+      detail, workspaceId: workspace.id,
+      createdAt: record?.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    const next = records.filter(
+      (r) => !(r.tenantId === tenant.id && r.kind === kind));
+    next.push(record);
+    await store.setSetting('provisioning', next);
+    await audit(user, tenant.id, `provision.${status}`,
+      `${kind}: ${detail}`);
+    return record;
   }
 
   // Tile probes are cached briefly so the dashboard does not hammer
@@ -919,6 +1113,53 @@ export async function createHorizonServer(options = {}) {
         return res.end();
       }
 
+      // SSO handoff verification (app server-to-server): the app
+      // presents its shared secret; Horizon verifies signature,
+      // audience, expiry, and single use. See docs/SSO-HANDOFF.md.
+      if (route === 'POST /api/horizon/sso/verify') {
+        const { app, token } = await readJson(req);
+        const kind = String(app || '');
+        if (!SUITE_APPS.some(([k]) => k === kind)) {
+          return send(res, 404, { ok: false, error: 'Unknown Nova app.' });
+        }
+        const appSecret = env[`HORIZON_APP_${kind.toUpperCase()}_SSO_SECRET`] || '';
+        if (!appSecret) {
+          return send(res, 501, { ok: false, configured: false,
+            error: 'SSO handoff is not configured for this app (no shared secret set on Horizon).' });
+        }
+        const presented = String(req.headers['x-horizon-app-secret'] || '');
+        if (presented.length !== appSecret.length
+          || !timingSafeEqual(Buffer.from(presented), Buffer.from(appSecret))) {
+          return send(res, 401, { ok: false, error: 'App secret did not match.' });
+        }
+        const parts = String(token || '').split('.');
+        if (parts.length !== 3) return send(res, 400, { ok: false, error: 'Malformed token.' });
+        const expected = b64url(createHmac('sha256', appSecret)
+          .update(`${parts[0]}.${parts[1]}`).digest());
+        if (parts[2].length !== expected.length
+          || !timingSafeEqual(Buffer.from(parts[2]), Buffer.from(expected))) {
+          return send(res, 401, { ok: false, error: 'Token signature did not verify.' });
+        }
+        let claims;
+        try {
+          claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString());
+        } catch { return send(res, 400, { ok: false, error: 'Malformed token claims.' }); }
+        if (claims.aud !== kind || claims.iss !== 'nova-horizon') {
+          return send(res, 401, { ok: false, error: 'Token audience/issuer mismatch.' });
+        }
+        if (!claims.exp || claims.exp * 1000 <= Date.now()) {
+          return send(res, 401, { ok: false, error: 'Token expired. Launch the app again from Horizon.' });
+        }
+        if (usedJtis.has(claims.jti)) {
+          return send(res, 401, { ok: false, error: 'Token already used (single-use handoff).' });
+        }
+        usedJtis.set(claims.jti, claims.exp * 1000);
+        for (const [jti, exp] of usedJtis) {
+          if (exp <= Date.now()) usedJtis.delete(jti);
+        }
+        return send(res, 200, { ok: true, claims });
+      }
+
       // Everything below requires a Horizon session.
       const session = await currentUser(req);
       if (url.pathname.startsWith('/api/')) {
@@ -1074,7 +1315,26 @@ export async function createHorizonServer(options = {}) {
             Promise.all(SUITE_APPS.map(([k, n]) => probeTile(k, n, config, refresh))),
             probeNovaCloud(refresh),
           ]);
-          const tiles = allTiles.filter((t) => appEnabledFor(active, user, t.kind));
+          const { tenants, plans, deployment } = await loadTenancy();
+          const tenant = tenants.find(
+            (t) => t.id === (active?.tenantId || 'default')) || tenants[0] || null;
+          const ent = entitlementsFor(tenant, plans, ALL_KINDS);
+          const provisionRecords = await loadProvisioning();
+          const tiles = allTiles
+            .filter((t) => appEnabledFor(active, user, t.kind))
+            .map((t) => {
+              const entitled = appEntitled(tenant, plans, ALL_KINDS, t.kind);
+              const record = provisionRecords.find(
+                (r) => r.tenantId === tenant?.id && r.kind === t.kind);
+              return { ...t, entitled, locked: !entitled,
+                planName: ent.planName,
+                embeddable: Boolean(config[t.kind].embeddable),
+                provisionState: record?.status
+                  || (deployment === 'cloud' ? 'not_started'
+                    : 'not_available_self_hosted'),
+                launchable: t.launchable && entitled
+                  && tenant?.status !== 'suspended' };
+            });
           await recordProbes(tiles);
           const history = await loadHistory();
           for (const tile of tiles) tile.history = summarizeHistory(history, tile.kind);
@@ -1102,6 +1362,17 @@ export async function createHorizonServer(options = {}) {
           if (user.role === 'admin' && configured === 0) {
             needsAttention.push({ severity: 'medium', title: 'Finish suite setup', detail: 'Connect your Nova apps in Settings so their tiles go live.' });
           }
+          for (const r of provisionRecords.filter(
+            (x) => x.tenantId === tenant?.id
+              && ['failed', 'not_configured'].includes(x.status))) {
+            needsAttention.push({ severity: r.status === 'failed' ? 'high' : 'medium',
+              title: `${SUITE_APPS.find(([k]) => k === r.kind)?.[1] || r.kind} provisioning ${r.status.replaceAll('_', ' ')}`,
+              detail: r.detail });
+          }
+          if (tenant?.status === 'suspended') {
+            needsAttention.push({ severity: 'high', title: `${tenant.name} is suspended`,
+              detail: 'App launches are blocked until the master administrator reactivates this tenant.' });
+          }
           if (novaCloud.configured && !novaCloud.reachable) {
             needsAttention.push({ severity: 'high', title: 'NovaCloud needs attention', detail: 'Horizon is linked to NovaCloud but its health check is not answering.' });
           }
@@ -1119,6 +1390,11 @@ export async function createHorizonServer(options = {}) {
               .filter(([kind]) => !appEnabledFor(active, user, kind))
               .map(([kind, name]) => ({ kind, name })),
             tagline: 'Endless solutions. Endless support.',
+            deploymentMode: deployment,
+            tenant: tenant ? publicTenant(tenant, plans, user,
+              (await loadWorkspaces())) : null,
+            tenants: visibleTenants(tenants, user)
+              .map((t) => publicTenant(t, plans, user, [])),
             tiles, needsAttention,
             suiteHealth: [
               { label: 'Apps online', value: `${online} of ${configured} configured` },
@@ -1136,6 +1412,8 @@ export async function createHorizonServer(options = {}) {
               { label: 'Health monitoring', value: monitor.enabled
                 ? `Every ${monitor.intervalSeconds}s${alertWebhookUrl ? ' · webhook alerts' : ''}${alertEmail ? ' · email alerts when SMTP configured' : ''}`
                 : 'Dashboard checks only' },
+              { label: 'Tenant', value: tenant ? `${tenant.name} · ${ent.planName}${ent.priceLabel ? ` · ${ent.priceLabel}` : ''}` : '—' },
+              { label: 'Deployment', value: deployment === 'cloud' ? 'Cloud (auto-provisioning on)' : 'Self-hosted (no auto-provisioning)' },
               { label: 'Storage', value: store.kind === 'postgresql' ? 'PostgreSQL' : 'Local file (configure PostgreSQL)' },
             ],
             infrastructure: {
@@ -1166,19 +1444,59 @@ export async function createHorizonServer(options = {}) {
               error: `${app[1]} is turned off for you in ${active ? active.name : 'this workspace'}. Ask an administrator to enable it in Settings > Workspaces.`,
             });
           }
-          const { url: appUrl, launchPath, sso } = (await suiteConfig())[kind];
-          if (!appUrl) return send(res, 501, { error: `${app[1]} is not configured on this Horizon instance yet.` });
-          // SSO launch deep-links to the app's own NovaGate login start;
-          // Horizon mints no tokens for suite apps. Without an SSO
-          // launch path this is a plain direct launch, said plainly.
+          const config = await suiteConfig();
+          const { tenants, plans, deployment } = await loadTenancy();
+          const tenant = tenants.find(
+            (t) => t.id === (active?.tenantId || 'default')) || tenants[0];
+          const records = await loadProvisioning();
+          const existing = records.find(
+            (r) => r.tenantId === tenant.id && r.kind === kind);
+          const decision = launchDecision({
+            tenant, plans, allKinds: ALL_KINDS, kind,
+            appConfigured: Boolean(config[kind].url),
+            deploymentMode: deployment, provisionRecord: existing,
+          });
+          if (!decision.allowed) {
+            await audit(user, tenant.id, 'launch.denied',
+              `${kind}: ${decision.error}`);
+            return send(res, decision.status,
+              { error: decision.error, code: decision.code || null });
+          }
+          // First click in cloud mode auto-provisions the tenant
+          // workspace for this entitled app (honest states inside).
+          const provision = await ensureProvisioned(user, tenant, kind, config);
+          const { url: appUrl, launchPath, sso, embeddable } = config[kind];
           const launchUrl = launchPath ? new URL(launchPath, appUrl).toString() : appUrl;
-          const mode = sso && launchPath ? 'sso' : 'direct';
+          const ent = entitlementsFor(tenant, plans, ALL_KINDS);
+          const handoff = ent.features.ssoHandoff
+            ? mintHandoff(user, tenant, active, kind) : null;
+          const embedAllowed = Boolean(embeddable && ent.features.embeddedLaunch);
+          const mode = embedAllowed ? 'embedded'
+            : (sso && launchPath ? 'sso' : 'direct');
           await activity(user, 'launch', `Opened ${app[1]} (${mode})`, launchUrl);
+          await audit(user, tenant.id, 'launch',
+            `${kind} via ${mode}; provisioning ${provision.status}`);
           return send(res, 200, {
             url: launchUrl, mode,
-            note: mode === 'sso'
-              ? `Opening ${app[1]} through NovaGate SSO.`
-              : `${app[1]} has no SSO launch path configured yet; opening it directly.`,
+            embed: { allowed: embedAllowed, url: embedAllowed ? launchUrl : null,
+              note: embedAllowed
+                ? 'Opens inside Horizon. If the app refuses framing, use Open full window.'
+                : 'This app is not marked embeddable; it opens from the Horizon shell.' },
+            provisioning: provision,
+            handoff: handoff
+              ? { configured: true, token: handoff.token,
+                  expiresAt: new Date(handoff.claims.exp * 1000).toISOString(),
+                  audience: kind, tenantId: tenant.id,
+                  verifyPath: '/api/horizon/sso/verify' }
+              : { configured: false,
+                  reason: !ent.features.ssoHandoff
+                    ? `SSO handoff is not included in the ${ent.planName} plan.`
+                    : 'No per-app SSO shared secret is configured on Horizon yet.' },
+            note: mode === 'embedded'
+              ? `Opening ${app[1]} inside Horizon.`
+              : mode === 'sso'
+                ? `Opening ${app[1]} through NovaGate SSO.`
+                : `${app[1]} has no SSO launch path configured yet; opening it directly.`,
           });
         }
 
@@ -1196,6 +1514,8 @@ export async function createHorizonServer(options = {}) {
           if (!adminOnly()) return;
           const config = await suiteConfig();
           const users = await store.listUsers();
+          const tenancy = await loadTenancy();
+          const allWorkspaces = await loadWorkspaces();
           return send(res, 200, {
             workspaceName: await workspaceNameFor(user),
             mail: smtpStatus((await mailRecord()).record, (await mailRecord()).source),
@@ -1204,6 +1524,10 @@ export async function createHorizonServer(options = {}) {
             monitoring: monitoringStatus(),
             workspaces: (await loadWorkspaces()).map((w) => publicWorkspace(w, user)),
             preferences: await preferencesFor(user),
+            deploymentMode: await deploymentMode(),
+            tenants: tenancy.tenants.map((t) => publicTenant(
+              t, tenancy.plans, user, allWorkspaces)),
+            plans: tenancy.plans,
             apps: SUITE_APPS.map(([kind, name]) => ({ kind, name, ...config[kind] })),
             users: users.map((u) => ({
               ...publicUser(u), createdAt: u.createdAt || null,
@@ -1247,7 +1571,14 @@ export async function createHorizonServer(options = {}) {
               || /[\s\\]/.test(statusPath))) {
               return send(res, 400, { error: `${kind} status path must be a path on the app (starting with /, no spaces).` });
             }
-            saved[kind] = { url: appUrl, health, launchPath, sso: Boolean(value?.sso), statusPath };
+            const provisionPath = String(value?.provisionPath || '').trim();
+            if (provisionPath && (!provisionPath.startsWith('/')
+              || provisionPath.startsWith('//') || /[\s\\]/.test(provisionPath))) {
+              return send(res, 400, { error: `${kind} provision path must be a path on the app (starting with /, no spaces).` });
+            }
+            saved[kind] = { url: appUrl, health, launchPath,
+              sso: Boolean(value?.sso), statusPath,
+              embeddable: Boolean(value?.embeddable), provisionPath };
           }
           await store.setSetting('suiteApps', saved);
           await activity(user, 'setup', 'Suite app configuration saved',
@@ -1455,6 +1786,15 @@ export async function createHorizonServer(options = {}) {
             createdAt: new Date().toISOString(),
           });
           await activity(user, 'setup', 'Person added', `${cleanEmail} (${created.role})`);
+          if (!isMaster(created)) {
+            const { tenants } = await loadTenancy();
+            const def = tenants.find((t) => t.id === 'default');
+            if (def && !def.memberRoles[created.id]) {
+              def.memberRoles[created.id] = 'member';
+              await saveTenants(tenants);
+            }
+          }
+          await audit(user, 'default', 'user.created', cleanEmail);
           let inviteEmail = { sent: false, configured: (await mailConfig()).configured };
           if (inviteEmail.configured) {
             try {
@@ -1556,8 +1896,20 @@ export async function createHorizonServer(options = {}) {
           });
         }
         if (route === 'POST /api/horizon/admin/workspaces') {
-          if (!adminOnly()) return;
-          const { name, description, memberIds, appAccess } = await readJson(req);
+          const { name, description, memberIds, appAccess, tenantId } = await readJson(req);
+          const { tenants, plans } = await loadTenancy();
+          const tenant = tenants.find((t) => t.id === (tenantId || 'default'));
+          if (!tenant) return send(res, 404, { error: 'Tenant not found.' });
+          if (!canAdminTenant(tenant, user)) {
+            return send(res, 403, { error: 'Only the master administrator or this tenant\'s administrator can create workspaces here.' });
+          }
+          const ent = entitlementsFor(tenant, plans, ALL_KINDS);
+          const existingCount = (await loadWorkspaces())
+            .filter((w) => (w.tenantId || 'default') === tenant.id).length;
+          if (ent.limits.workspaces !== null
+            && existingCount >= ent.limits.workspaces && !isMaster(user)) {
+            return send(res, 403, { error: `The ${ent.planName} plan allows ${ent.limits.workspaces} workspace(s) for ${tenant.name}.` });
+          }
           const cleanName = String(name || '').trim().slice(0, 120);
           if (!cleanName) return send(res, 400, { error: 'Give the workspace a name.' });
           const list = await loadWorkspaces();
@@ -1566,18 +1918,23 @@ export async function createHorizonServer(options = {}) {
           }
           const users = await store.listUsers();
           const members = Array.isArray(memberIds)
-            ? memberIds.map(String).filter((id) => users.some((u) => u.id === id))
-            : users.map((u) => u.id);
+            ? memberIds.map(String).filter((id) => users.some((u) => u.id === id)
+                && (isMaster(users.find((u) => u.id === id))
+                  || tenant.memberRoles[id]))
+            : users.filter((u) => isMaster(u) || tenant.memberRoles[u.id])
+              .map((u) => u.id);
           if (!members.includes(user.id)) members.push(user.id);
           const created = {
             id: newId(), name: cleanName,
             description: String(description || '').trim().slice(0, 400),
             createdAt: new Date().toISOString(), memberIds: members,
+            tenantId: tenant.id,
             appAccess: cleanAppAccess(appAccess), userAppAccess: {},
           };
           list.push(created);
           await saveWorkspaces(list);
           await activity(user, 'workspace', 'Workspace created', cleanName);
+          await audit(user, tenant.id, 'workspace.created', cleanName);
           return send(res, 201, { workspace: publicWorkspace(created, user),
             workspaces: list.map((w) => publicWorkspace(w, user)) });
         }
@@ -1644,7 +2001,9 @@ export async function createHorizonServer(options = {}) {
           if (['system', 'light', 'dark'].includes(body.theme)) next.theme = body.theme;
           if (['comfortable', 'compact'].includes(body.density)) next.density = body.density;
           if (typeof body.sidebarCollapsed === 'boolean') next.sidebarCollapsed = body.sidebarCollapsed;
-          if (['apps', 'activity', 'health', 'calendar', 'integrations'].includes(body.landingTab)) {
+          if (['home', 'apps', 'tenants', 'plans', 'users', 'provisioning',
+            'billing', 'activity', 'health', 'calendar', 'integrations']
+            .includes(body.landingTab)) {
             next.landingTab = body.landingTab;
           }
           if (typeof body.reduceMotion === 'boolean') next.reduceMotion = body.reduceMotion;
@@ -1719,7 +2078,11 @@ export async function createHorizonServer(options = {}) {
           const events = await loadCalendarEvents();
           const target = events.find((e) => e.id === decodeURIComponent(calendarMatch[1]));
           if (!target) return send(res, 404, { error: 'Event not found.' });
-          if (user.role !== 'admin' && target.createdBy !== user.id) {
+          const { visible: calVisible } = await activeWorkspace(user);
+          if (!calVisible.some((w) => w.id === target.workspaceId)) {
+            return send(res, 404, { error: 'Event not found.' });
+          }
+          if (!isMaster(user) && target.createdBy !== user.id) {
             return send(res, 403, { error: 'Only the event creator or an administrator can edit it.' });
           }
           const title = body.title === undefined ? target.title
@@ -1748,7 +2111,11 @@ export async function createHorizonServer(options = {}) {
           const events = await loadCalendarEvents();
           const target = events.find((e) => e.id === decodeURIComponent(calendarMatch[1]));
           if (!target) return send(res, 404, { error: 'Event not found.' });
-          if (user.role !== 'admin' && target.createdBy !== user.id) {
+          const { visible: calVisibleDel } = await activeWorkspace(user);
+          if (!calVisibleDel.some((w) => w.id === target.workspaceId)) {
+            return send(res, 404, { error: 'Event not found.' });
+          }
+          if (!isMaster(user) && target.createdBy !== user.id) {
             return send(res, 403, { error: 'Only the event creator or an administrator can delete it.' });
           }
           await store.setSetting('calendarEvents',
@@ -1854,7 +2221,10 @@ export async function createHorizonServer(options = {}) {
         }
 
         if (route === 'GET /api/activity') {
-          const rows = await store.listActivity(50);
+          const allRows = await store.listActivity(200);
+          // Isolation: non-master users see only their own activity.
+          const rows = (isMaster(user) ? allRows
+            : allRows.filter((r) => r.userId === user.id)).slice(0, 50);
           return send(res, 200, rows.map((r) => ({
             id: r.id, kind: r.kind, title: r.title, detail: r.detail || '',
             createdAt: r.createdAt,
@@ -1881,6 +2251,424 @@ export async function createHorizonServer(options = {}) {
               sso: { configured: novagate.configured, label: novagate.label },
             });
           }
+        }
+
+        // --- Zoho-like depth (v0.11): tenants, plans/entitlements,
+        // users/roles, provisioning, billing, audit, dashboard.
+        const tenantFromQuery = async () => {
+          const { tenants, plans, deployment } = await loadTenancy();
+          const wanted = url.searchParams.get('tenantId');
+          const { active } = await activeWorkspace(user);
+          const tenant = tenants.find((t) => t.id === wanted)
+            || tenants.find((t) => t.id === (active?.tenantId || 'default'))
+            || visibleTenants(tenants, user)[0] || null;
+          return { tenants, plans, deployment, tenant, active };
+        };
+
+        if (route === 'GET /api/horizon/dashboard') {
+          const { tenants, plans, deployment, tenant } = await tenantFromQuery();
+          if (!tenant || !visibleTenants(tenants, user)
+            .some((t) => t.id === tenant.id)) {
+            return send(res, 404, { error: 'Tenant not found.' });
+          }
+          const workspaces = (await loadWorkspaces())
+            .filter((w) => (w.tenantId || 'default') === tenant.id);
+          const records = (await loadProvisioning())
+            .filter((r) => r.tenantId === tenant.id);
+          const config = await suiteConfig();
+          const ent = entitlementsFor(tenant, plans, ALL_KINDS);
+          const auditRows = ((await store.getSetting('auditLog')) || [])
+            .filter((r) => isMaster(user) || r.tenantId === tenant.id)
+            .slice(-10).reverse();
+          return send(res, 200, {
+            deploymentMode: deployment,
+            tenant: publicTenant(tenant, plans, user, await loadWorkspaces()),
+            tenants: visibleTenants(tenants, user)
+              .map((t) => publicTenant(t, plans, user, [])),
+            counts: {
+              workspaces: workspaces.length,
+              members: Object.keys(tenant.memberRoles || {}).length,
+              appsEntitled: ALL_KINDS.filter(
+                (k) => appEntitled(tenant, plans, ALL_KINDS, k)).length,
+              appsTotal: ALL_KINDS.length,
+              appsConfigured: ALL_KINDS.filter((k) => config[k].url).length,
+              provisioned: records.filter((r) => r.status === 'provisioned').length,
+              provisioningAttention: records.filter(
+                (r) => ['failed', 'not_configured'].includes(r.status)).length,
+            },
+            provisioning: records,
+            billing: { configured: false, status: 'not_configured',
+              planName: ent.planName, priceLabel: ent.priceLabel },
+            recentAudit: auditRows,
+          });
+        }
+
+        if (route === 'GET /api/horizon/tenants') {
+          const { tenants, plans, deployment } = await loadTenancy();
+          const workspaces = await loadWorkspaces();
+          return send(res, 200, {
+            deploymentMode: deployment, isMaster: isMaster(user),
+            tenants: visibleTenants(tenants, user)
+              .map((t) => publicTenant(t, plans, user, workspaces)),
+          });
+        }
+        if (route === 'POST /api/horizon/admin/tenants') {
+          if (!adminOnly()) return;
+          const body = await readJson(req);
+          const name = String(body.name || '').trim().slice(0, 120);
+          if (!name) return send(res, 400, { error: 'Give the tenant organization a name.' });
+          const planId = body.planId === null || body.planId === ''
+            ? null : String(body.planId || 'free');
+          if (planId !== null && !PLAN_IDS.includes(planId)) {
+            return send(res, 400, { error: 'Plan must be free, premium, or enterprise.' });
+          }
+          const { tenants, plans } = await loadTenancy();
+          const slug = slugify(body.slug || name);
+          if (tenants.some((t) => t.slug === slug)) {
+            return send(res, 409, { error: 'A tenant with that slug already exists.' });
+          }
+          const memberRoles = {};
+          if (body.adminEmail) {
+            const adminUser = await store.getUserByLogin(
+              String(body.adminEmail).trim().toLowerCase());
+            if (!adminUser) {
+              return send(res, 400, { error: 'Tenant admin email has no Horizon account yet. Create the person first, then delegate.' });
+            }
+            if (!isMaster(adminUser)) memberRoles[adminUser.id] = 'tenant_admin';
+          }
+          const tenant = {
+            id: newId(), name, slug, planId, status: 'active',
+            memberRoles, appOverrides: {},
+            createdAt: new Date().toISOString(), createdBy: user.id,
+          };
+          tenants.push(tenant);
+          await saveTenants(tenants);
+          await audit(user, tenant.id, 'tenant.created',
+            `${name} on ${planId || 'no plan'}`);
+          return send(res, 201, {
+            tenant: publicTenant(tenant, plans, user, []) });
+        }
+        const tenantMatch = url.pathname.match(
+          /^\/api\/horizon\/(admin\/)?tenants\/([^/]+)$/);
+        if (tenantMatch && req.method === 'GET' && !tenantMatch[1]) {
+          const { tenants, plans } = await loadTenancy();
+          const tenant = tenants.find(
+            (t) => t.id === decodeURIComponent(tenantMatch[2]));
+          if (!tenant || !visibleTenants(tenants, user)
+            .some((t) => t.id === tenant.id)) {
+            return send(res, 404, { error: 'Tenant not found.' });
+          }
+          const users = await store.listUsers();
+          return send(res, 200, {
+            tenant: publicTenant(tenant, plans, user, await loadWorkspaces()),
+            members: Object.entries(tenant.memberRoles || {}).map(([uid, role]) => {
+              const member = users.find((u) => u.id === uid);
+              return member ? { id: uid, email: member.email,
+                displayName: member.displayName, role,
+                disabled: Boolean(member.disabled) } : null;
+            }).filter(Boolean),
+            workspaces: (await loadWorkspaces())
+              .filter((w) => (w.tenantId || 'default') === tenant.id)
+              .map((w) => publicWorkspace(w, user)),
+          });
+        }
+        if (tenantMatch && req.method === 'PUT' && tenantMatch[1]) {
+          if (!adminOnly()) return;
+          const body = await readJson(req);
+          const { tenants, plans } = await loadTenancy();
+          const tenant = tenants.find(
+            (t) => t.id === decodeURIComponent(tenantMatch[2]));
+          if (!tenant) return send(res, 404, { error: 'Tenant not found.' });
+          if (body.name !== undefined) {
+            const name = String(body.name || '').trim().slice(0, 120);
+            if (!name) return send(res, 400, { error: 'Give the tenant a name.' });
+            tenant.name = name;
+          }
+          if (body.planId !== undefined) {
+            if (body.planId !== null && !PLAN_IDS.includes(body.planId)) {
+              return send(res, 400, { error: 'Plan must be free, premium, enterprise, or null (no plan).' });
+            }
+            tenant.planId = body.planId;
+          }
+          if (body.status !== undefined) {
+            if (!['active', 'suspended'].includes(body.status)) {
+              return send(res, 400, { error: 'Status must be active or suspended.' });
+            }
+            tenant.status = body.status;
+          }
+          if (body.appOverrides !== undefined) {
+            tenant.appOverrides = Object.fromEntries(ALL_KINDS
+              .filter((k) => typeof body.appOverrides?.[k] === 'boolean')
+              .map((k) => [k, body.appOverrides[k]]));
+          }
+          await saveTenants(tenants);
+          await audit(user, tenant.id, 'tenant.updated',
+            `plan=${tenant.planId || 'none'} status=${tenant.status}`);
+          return send(res, 200, {
+            tenant: publicTenant(tenant, plans, user, await loadWorkspaces()) });
+        }
+        const tenantMemberMatch = url.pathname.match(
+          /^\/api\/horizon\/tenants\/([^/]+)\/members(?:\/([^/]+))?$/);
+        if (tenantMemberMatch && ['POST', 'PUT', 'DELETE'].includes(req.method)) {
+          const { tenants, plans } = await loadTenancy();
+          const tenant = tenants.find(
+            (t) => t.id === decodeURIComponent(tenantMemberMatch[1]));
+          if (!tenant || !visibleTenants(tenants, user)
+            .some((t) => t.id === tenant.id)) {
+            return send(res, 404, { error: 'Tenant not found.' });
+          }
+          if (!canAdminTenant(tenant, user)) {
+            return send(res, 403, { error: 'Only the master administrator or this tenant\'s administrator can manage its people.' });
+          }
+          const body = req.method === 'DELETE' ? {} : await readJson(req);
+          const ent = entitlementsFor(tenant, plans, ALL_KINDS);
+          if (req.method === 'DELETE') {
+            const targetId = decodeURIComponent(tenantMemberMatch[2] || '');
+            if (!tenant.memberRoles[targetId]) {
+              return send(res, 404, { error: 'That person is not in this tenant.' });
+            }
+            delete tenant.memberRoles[targetId];
+            const workspaces = await loadWorkspaces();
+            for (const w of workspaces) {
+              if ((w.tenantId || 'default') === tenant.id) {
+                w.memberIds = w.memberIds.filter((id) => id !== targetId);
+              }
+            }
+            await saveWorkspaces(workspaces);
+            await saveTenants(tenants);
+            await audit(user, tenant.id, 'tenant.member_removed', targetId);
+            return send(res, 200, { ok: true });
+          }
+          const role = String(body.role || 'member');
+          if (!TENANT_ROLES.includes(role)) {
+            return send(res, 400, { error: 'Role must be tenant_admin, member, or viewer.' });
+          }
+          let target = null;
+          if (tenantMemberMatch[2]) {
+            target = await store.getUserById(
+              decodeURIComponent(tenantMemberMatch[2]));
+          } else if (body.email && body.password) {
+            // Tenant admin creates a person inside their tenant only;
+            // global role stays member, never master.
+            const cleanEmail = String(body.email).trim().toLowerCase();
+            if (!cleanEmail.includes('@')) {
+              return send(res, 400, { error: 'Enter a valid email address.' });
+            }
+            if (String(body.password).length < 10) {
+              return send(res, 400, { error: 'Temporary password must be at least 10 characters.' });
+            }
+            if (await store.getUserByLogin(cleanEmail)) {
+              return send(res, 409, { error: 'That email already has a Horizon account. Add them by email without a password instead.' });
+            }
+            if (ent.limits.seats !== null
+              && Object.keys(tenant.memberRoles).length >= ent.limits.seats
+              && !isMaster(user)) {
+              return send(res, 403, { error: `The ${ent.planName} plan allows ${ent.limits.seats} seat(s) for ${tenant.name}.` });
+            }
+            target = await store.createUser({
+              id: newId(), email: cleanEmail,
+              username: cleanEmail.split('@')[0],
+              displayName: String(body.displayName || cleanEmail).trim(),
+              role: 'member', passwordHash: hashPassword(body.password),
+              emailVerified: false, mustChangePassword: true,
+              workspaceName: tenant.name,
+              createdAt: new Date().toISOString(),
+            });
+          } else if (body.email || body.userId) {
+            target = body.userId
+              ? await store.getUserById(String(body.userId))
+              : await store.getUserByLogin(String(body.email).trim().toLowerCase());
+            if (!target) {
+              return send(res, 404, { error: 'No Horizon account with that email. Create them with a temporary password.' });
+            }
+            if (isMaster(target)) {
+              return send(res, 400, { error: 'The master administrator already reaches every tenant.' });
+            }
+            if (!tenant.memberRoles[target.id]
+              && ent.limits.seats !== null
+              && Object.keys(tenant.memberRoles).length >= ent.limits.seats
+              && !isMaster(user)) {
+              return send(res, 403, { error: `The ${ent.planName} plan allows ${ent.limits.seats} seat(s) for ${tenant.name}.` });
+            }
+          }
+          if (!target) return send(res, 400, { error: 'Send an email or userId.' });
+          tenant.memberRoles[target.id] = role;
+          await saveTenants(tenants);
+          await audit(user, tenant.id, 'tenant.member_set',
+            `${target.email} as ${role}`);
+          return send(res, 200, { ok: true,
+            member: { id: target.id, email: target.email,
+              displayName: target.displayName, role } });
+        }
+
+        if (route === 'GET /api/horizon/plans') {
+          const { plans, tenant } = await tenantFromQuery();
+          return send(res, 200, {
+            plans, isMaster: isMaster(user),
+            currentTenantId: tenant?.id || null,
+            entitlements: tenant
+              ? entitlementsFor(tenant, plans, ALL_KINDS) : null,
+            note: 'Prices are not set until the master administrator configures a price label. No price is invented.',
+          });
+        }
+        if (route === 'PUT /api/horizon/admin/plans') {
+          if (!adminOnly()) return;
+          const { plans: input } = await readJson(req);
+          if (!input || typeof input !== 'object') {
+            return send(res, 400, { error: 'Send the plan configuration.' });
+          }
+          const saved = { ...((await store.getSetting('plans')) || {}) };
+          for (const id of PLAN_IDS) {
+            if (input[id] && typeof input[id] === 'object') saved[id] = input[id];
+          }
+          await store.setSetting('plans', saved);
+          await audit(user, null, 'plans.updated',
+            Object.keys(saved).join(', '));
+          return send(res, 200, {
+            ok: true, plans: effectivePlans(saved, ALL_KINDS) });
+        }
+        if (route === 'PUT /api/horizon/admin/deployment') {
+          if (!adminOnly()) return;
+          const { deploymentMode: mode } = await readJson(req);
+          if (!['cloud', 'self-hosted'].includes(mode)) {
+            return send(res, 400, { error: 'Deployment mode must be cloud or self-hosted.' });
+          }
+          await store.setSetting('deploymentMode', mode);
+          await audit(user, null, 'deployment.updated', mode);
+          return send(res, 200, { ok: true,
+            deploymentMode: await deploymentMode(),
+            envOverride: Boolean(env.HORIZON_DEPLOYMENT_MODE) });
+        }
+
+        if (route === 'GET /api/horizon/provisioning') {
+          const { tenants, plans, deployment, tenant } = await tenantFromQuery();
+          if (!tenant || !visibleTenants(tenants, user)
+            .some((t) => t.id === tenant.id)) {
+            return send(res, 404, { error: 'Tenant not found.' });
+          }
+          const config = await suiteConfig();
+          const records = await loadProvisioning();
+          return send(res, 200, {
+            deploymentMode: deployment, tenantId: tenant.id,
+            apps: SUITE_APPS.map(([kind, name]) => {
+              const record = records.find(
+                (r) => r.tenantId === tenant.id && r.kind === kind);
+              return { kind, name,
+                entitled: appEntitled(tenant, plans, ALL_KINDS, kind),
+                configured: Boolean(config[kind].url),
+                provisionEndpointConfigured: Boolean(config[kind].provisionPath),
+                status: record?.status || (deployment === 'cloud'
+                  ? 'not_started' : 'not_available_self_hosted'),
+                detail: record?.detail || (deployment === 'cloud'
+                  ? 'Provisions automatically on first launch.'
+                  : 'Auto-provisioning is cloud-only; this instance is self-hosted.'),
+                workspaceId: record?.workspaceId || null,
+                updatedAt: record?.updatedAt || null };
+            }),
+          });
+        }
+        const provisionRetryMatch = url.pathname.match(
+          /^\/api\/horizon\/provisioning\/([a-z]+)\/retry$/);
+        if (provisionRetryMatch && req.method === 'POST') {
+          const body = await readJson(req).catch(() => ({}));
+          const { tenants, plans } = await loadTenancy();
+          const tenant = tenants.find((t) => t.id === body.tenantId)
+            || visibleTenants(tenants, user)[0];
+          if (!tenant || !visibleTenants(tenants, user)
+            .some((t) => t.id === tenant.id)) {
+            return send(res, 404, { error: 'Tenant not found.' });
+          }
+          if (!canAdminTenant(tenant, user)) {
+            return send(res, 403, { error: 'Only the master administrator or this tenant\'s administrator can retry provisioning.' });
+          }
+          const kind = provisionRetryMatch[1];
+          if (!SUITE_APPS.some(([k]) => k === kind)) {
+            return send(res, 404, { error: 'Unknown Nova app.' });
+          }
+          if (!appEntitled(tenant, plans, ALL_KINDS, kind)) {
+            return send(res, 403, { error: 'That app is not in this tenant\'s plan.' });
+          }
+          if ((await deploymentMode()) !== 'cloud') {
+            return send(res, 501, { error: 'Auto-provisioning is cloud-only; this instance is self-hosted.' });
+          }
+          const record = await ensureProvisioned(
+            user, tenant, kind, await suiteConfig());
+          return send(res, 200, { provisioning: record });
+        }
+
+        if (route === 'GET /api/horizon/billing') {
+          const { tenants, plans, tenant } = await tenantFromQuery();
+          if (!tenant || !visibleTenants(tenants, user)
+            .some((t) => t.id === tenant.id)) {
+            return send(res, 404, { error: 'Tenant not found.' });
+          }
+          const ent = entitlementsFor(tenant, plans, ALL_KINDS);
+          return send(res, 200, {
+            configured: false, status: 'not_configured', provider: null,
+            tenantId: tenant.id, tenantName: tenant.name,
+            planId: ent.planId, planName: ent.planName,
+            priceLabel: ent.priceLabel, // null = not set, never invented
+            seatsUsed: Object.keys(tenant.memberRoles || {}).length,
+            seatsLimit: ent.limits.seats,
+            invoices: [],
+            detail: 'Billing is not configured on this Horizon instance yet. No payment provider is connected and no invoices exist. The master administrator sets plan price labels in Plans & Entitlements.',
+          });
+        }
+
+        if (route === 'GET /api/horizon/audit') {
+          const { tenants, plans, tenant } = await tenantFromQuery();
+          const limit = Math.min(500, Math.max(1,
+            Number(url.searchParams.get('limit')) || 100));
+          const rows = (await store.getSetting('auditLog')) || [];
+          let visible;
+          if (isMaster(user)) {
+            visible = url.searchParams.get('tenantId')
+              ? rows.filter((r) => r.tenantId === url.searchParams.get('tenantId'))
+              : rows;
+          } else if (tenant && canAdminTenant(tenant, user)) {
+            const ent = entitlementsFor(tenant, plans, ALL_KINDS);
+            if (!ent.features.auditLog) {
+              return send(res, 403, { code: 'not_entitled',
+                error: `The audit log is not included in the ${ent.planName} plan.` });
+            }
+            visible = rows.filter((r) => r.tenantId === tenant.id);
+          } else {
+            visible = rows.filter((r) => r.actorId === user.id);
+          }
+          return send(res, 200, { entries: visible.slice(-limit).reverse() });
+        }
+
+        if (route === 'GET /api/horizon/users-roles') {
+          const { tenants, tenant } = await tenantFromQuery();
+          if (!tenant || !visibleTenants(tenants, user)
+            .some((t) => t.id === tenant.id)) {
+            return send(res, 404, { error: 'Tenant not found.' });
+          }
+          const users = await store.listUsers();
+          const roster = users
+            .filter((u) => isMaster(u) || tenant.memberRoles[u.id])
+            .map((u) => ({ id: u.id, email: u.email,
+              displayName: u.displayName, globalRole: u.role,
+              tenantRole: tenantRoleOf(tenant, u),
+              disabled: Boolean(u.disabled),
+              emailVerified: Boolean(u.emailVerified),
+              totpEnabled: Boolean(u.totpEnabled) }));
+          return send(res, 200, { tenantId: tenant.id,
+            canManage: canAdminTenant(tenant, user), users: roster });
+        }
+
+        if (route === 'GET /api/horizon/sso-contract') {
+          return send(res, 200, {
+            contract: 'nova-horizon-sso-handoff/v1',
+            token: 'HS256 JWT signed with the per-app shared secret (HORIZON_APP_<APP>_SSO_SECRET, environment only)',
+            claims: ['iss=nova-horizon', 'aud=<app kind>', 'sub', 'email',
+              'name', 'tenantId', 'tenantSlug', 'workspaceId', 'role',
+              'iat', 'exp (5 minutes)', 'jti (single-use)'],
+            verify: 'POST /api/horizon/sso/verify with header x-horizon-app-secret and JSON {app, token}; returns claims once, replay is rejected.',
+            configuredApps: SUITE_APPS
+              .filter(([k]) => env[`HORIZON_APP_${k.toUpperCase()}_SSO_SECRET`])
+              .map(([k]) => k),
+          });
         }
 
         return send(res, 404, { error: 'Not found.' });
