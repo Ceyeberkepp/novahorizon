@@ -22,7 +22,7 @@ const json = (cookie, body) => ({
 });
 
 test('v0.10 polish: workspaces, app access, QR, calendar, integrations, preferences', async (t) => {
-  assert.equal(VERSION, '0.10.1');
+  assert.equal(VERSION, '0.10.2');
   const appServer = createServer((req, res) => {
     res.writeHead(req.url === '/api/health' ? 200 : 404, { 'content-type': 'application/json' });
     res.end('{"ok":true}');
@@ -152,6 +152,42 @@ test('v0.10 polish: workspaces, app access, QR, calendar, integrations, preferen
     title: 'Bad', start: 'not-a-date',
   }));
   assert.equal(res.status, 400);
+  // Calendar edit (v0.10.2): member cannot edit admin event; admin can;
+  // invalid range refused; edit persists in list.
+  res = await fetch(`${base}/api/horizon/calendar/events/${eventId}`, {
+    method: 'PATCH',
+    headers: { cookie: memberCookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ title: 'Hijack' }),
+  });
+  assert.equal(res.status, 403);
+  res = await fetch(`${base}/api/horizon/calendar/events/${eventId}`, {
+    method: 'PATCH',
+    headers: { cookie: adminCookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ title: 'Acme review moved', end: '2027-01-05T14:00:00.000Z' }),
+  });
+  assert.equal(res.status, 400);
+  res = await fetch(`${base}/api/horizon/calendar/events/${eventId}`, {
+    method: 'PATCH',
+    headers: { cookie: adminCookie, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      title: 'Acme review moved', start: '2027-01-06T15:00:00.000Z',
+      end: '2027-01-06T16:30:00.000Z', notes: 'Rescheduled',
+    }),
+  });
+  assert.equal(res.status, 200);
+  body = await res.json();
+  assert.equal(body.event.title, 'Acme review moved');
+  assert.equal(body.event.notes, 'Rescheduled');
+  assert.ok(body.event.updatedAt);
+  res = await fetch(`${base}/api/horizon/calendar`, { headers: { cookie: memberCookie } });
+  body = await res.json();
+  assert.equal(body.events[0].title, 'Acme review moved');
+  res = await fetch(`${base}/api/horizon/calendar/events/nope`, {
+    method: 'PATCH',
+    headers: { cookie: adminCookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ title: 'x' }),
+  });
+  assert.equal(res.status, 404);
 
   // Integrations: honest status + next step + live test.
   res = await fetch(`${base}/api/horizon/integrations`, { headers: { cookie: adminCookie } });

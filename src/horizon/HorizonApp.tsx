@@ -101,6 +101,7 @@ export default function HorizonApp() {
   const [calStart, setCalStart] = useState('');
   const [calEnd, setCalEnd] = useState('');
   const [calNotes, setCalNotes] = useState('');
+  const [editEventId, setEditEventId] = useState('');
   const [newWorkspaceName, setNewWorkspaceName] = useState('');
   const [newWorkspaceDesc, setNewWorkspaceDesc] = useState('');
   const [editWorkspaceId, setEditWorkspaceId] = useState('');
@@ -481,18 +482,37 @@ export default function HorizonApp() {
       setNotice(err instanceof Error ? err.message : 'Profile could not be saved.');
     }
   };
+  const localInput = (iso: string) => {
+    const d = new Date(iso);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+  const startEditEvent = (event: any) => {
+    setEditEventId(event.id); setCalTitle(event.title || '');
+    setCalStart(localInput(event.start)); setCalEnd(localInput(event.end));
+    setCalNotes(event.notes || '');
+  };
+  const cancelEditEvent = () => {
+    setEditEventId(''); setCalTitle(''); setCalStart(''); setCalEnd(''); setCalNotes('');
+  };
   const createEvent = async () => {
     try {
-      await adminRequest('/api/horizon/calendar/events', 'POST', {
+      const payload = {
         title: calTitle, start: calStart ? new Date(calStart).toISOString() : '',
         end: calEnd ? new Date(calEnd).toISOString() : undefined, notes: calNotes,
-      });
-      setCalTitle(''); setCalStart(''); setCalEnd(''); setCalNotes('');
+      };
+      if (editEventId) {
+        await adminRequest(`/api/horizon/calendar/events/${editEventId}`, 'PATCH', payload);
+      } else {
+        await adminRequest('/api/horizon/calendar/events', 'POST', payload);
+      }
+      const wasEditing = Boolean(editEventId);
+      cancelEditEvent();
       const res = await fetch('/api/horizon/calendar');
       if (res.ok) setCalendar(await res.json());
-      setNotice('Event added to this workspace calendar.');
+      setNotice(wasEditing ? 'Event updated.' : 'Event added to this workspace calendar.');
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : 'Event could not be added.');
+      setNotice(err instanceof Error ? err.message : 'Event could not be saved.');
     }
   };
   const deleteEvent = async (id: string) => {
@@ -1450,13 +1470,18 @@ export default function HorizonApp() {
                           </span>
                         </span>
                         {(home.user.role === 'admin' || event.createdBy === home.user.id) && (
-                          <button className="hz-link" onClick={() => void deleteEvent(event.id)}>
-                            Delete
-                          </button>
+                          <span>
+                            <button className="hz-link" onClick={() => startEditEvent(event)}>
+                              Edit
+                            </button>{' '}
+                            <button className="hz-link" onClick={() => void deleteEvent(event.id)}>
+                              Delete
+                            </button>
+                          </span>
                         )}
                       </div>
                     ))}
-                <h3>Add event</h3>
+                <h3>{editEventId ? 'Edit event' : 'Add event'}</h3>
                 <label className="hz-field"><span>Title</span>
                   <input value={calTitle} onChange={(e) => setCalTitle(e.target.value)} /></label>
                 <label className="hz-field"><span>Starts</span>
@@ -1469,8 +1494,11 @@ export default function HorizonApp() {
                   <input value={calNotes} onChange={(e) => setCalNotes(e.target.value)} /></label>
                 <div className="hz-security-actions">
                   <button className="hz-primary hz-primary-inline" onClick={() => void createEvent()}>
-                    Add event
+                    {editEventId ? 'Save event' : 'Add event'}
                   </button>
+                  {editEventId && (
+                    <button className="hz-link" onClick={cancelEditEvent}>Cancel edit</button>
+                  )}
                 </div>
               </section>
             )}

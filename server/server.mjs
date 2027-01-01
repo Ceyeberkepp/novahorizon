@@ -28,7 +28,7 @@ import {
   historyEntry, signWebhookBody, summarizeHistory,
 } from './monitor.mjs';
 
-export const VERSION = '0.10.1';
+export const VERSION = '0.10.2';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -1651,6 +1651,36 @@ export async function createHorizonServer(options = {}) {
         }
         const calendarMatch = url.pathname.match(
           /^\/api\/horizon\/calendar\/events\/([^/]+)$/);
+        if (calendarMatch && req.method === 'PATCH') {
+          const body = await readJson(req);
+          const events = await loadCalendarEvents();
+          const target = events.find((e) => e.id === decodeURIComponent(calendarMatch[1]));
+          if (!target) return send(res, 404, { error: 'Event not found.' });
+          if (user.role !== 'admin' && target.createdBy !== user.id) {
+            return send(res, 403, { error: 'Only the event creator or an administrator can edit it.' });
+          }
+          const title = body.title === undefined ? target.title
+            : String(body.title || '').trim().slice(0, 200);
+          const start = body.start === undefined ? new Date(target.start)
+            : new Date(body.start || '');
+          const end = body.end === undefined ? new Date(target.end)
+            : new Date(body.end || '');
+          if (!title || Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())
+            || end <= start) {
+            return send(res, 400, { error: 'Give the event a title and a valid start/end.' });
+          }
+          target.title = title;
+          target.start = start.toISOString();
+          target.end = end.toISOString();
+          if (body.notes !== undefined) {
+            target.notes = String(body.notes || '').trim().slice(0, 1000);
+          }
+          target.updatedBy = user.id;
+          target.updatedAt = new Date().toISOString();
+          await store.setSetting('calendarEvents', events.slice(-2000));
+          await activity(user, 'calendar', 'Event updated', title);
+          return send(res, 200, { event: target });
+        }
         if (calendarMatch && req.method === 'DELETE') {
           const events = await loadCalendarEvents();
           const target = events.find((e) => e.id === decodeURIComponent(calendarMatch[1]));
