@@ -22,7 +22,7 @@ const json = (cookie, body) => ({
 });
 
 test('v0.10 polish: workspaces, app access, QR, calendar, integrations, preferences', async (t) => {
-  assert.equal(VERSION, '0.10.5');
+  assert.equal(VERSION, '0.11.0');
   const appServer = createServer((req, res) => {
     res.writeHead(req.url === '/api/health' ? 200 : 404, { 'content-type': 'application/json' });
     res.end('{"ok":true}');

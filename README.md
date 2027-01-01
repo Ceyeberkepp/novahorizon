@@ -60,6 +60,39 @@ docker run -d --name nova-horizon -p 3000:3000 \
   nova-horizon
 ```
 
+## Zoho-like depth (v0.11)
+
+Tabs: **Home** (welcome dashboard), **Apps**, **Workspaces / Tenants**,
+**Plans & Entitlements**, **Users / Roles**, **Provisioning**,
+**Billing**, **Activity** (with tenant-scoped audit log), Calendar,
+Integrations, Health, Settings — sidebar on desktop, drawer + bottom
+nav on mobile, right Needs attention / Suite health panels preserved.
+
+- **Multi-tenant master model:** the master administrator delegates
+  tenant organizations and assigns Free / Premium / Enterprise plans.
+  Plan entitlements gate which apps/features a tenant can launch
+  (locked tiles say so; launch is refused server-side). Prices are
+  operator-configured labels — unset means "Price not set", never
+  invented. Per-tenant app overrides and tenant suspension are
+  master-only. Tenant isolation is enforced server-side (people,
+  workspaces, calendar, activity, audit).
+- **Embedded launcher:** entitled apps open inside the Horizon window
+  (iframe) when marked embeddable and the app allows framing;
+  otherwise an in-app shell with an explicit Open full window action.
+- **SSO handoff:** short-lived single-use HS256 token per app
+  (shared secret env-only) with tenant/role claims and a verify
+  endpoint — see `docs/SSO-HANDOFF.md`.
+- **Auto-provisioning (cloud only):** first launch of an entitled app
+  creates the tenant workspace and calls the app's provision
+  endpoint; states are honest (`provisioned`, `not_configured`,
+  `failed`, `not_available_self_hosted`). Self-hosted instances
+  cannot auto-provision.
+- **Billing:** honest placeholder — not configured, no provider, no
+  invoices, until billing is connected.
+- **Upgrade:** existing instances join a legacy default tenant with
+  no plan assigned (unrestricted) until the master admin assigns one;
+  nobody loses apps on upgrade. No schema migration.
+
 ## Configuration
 
 See `.env.example`. Highlights:
