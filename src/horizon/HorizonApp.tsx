@@ -425,6 +425,12 @@ export default function HorizonApp() {
         setNotice(`Connection test: ${data.integration.name} is ${data.integration.status}. ${data.integration.detail}`);
         const res = await fetch('/api/horizon/integrations');
         if (res.ok) setIntegrations(await res.json());
+      } else if (action === 'toggle-role' && target) {
+        const nextRole = target.role === 'admin' ? 'member' : 'admin';
+        await adminRequest(`/api/horizon/admin/users/${target.id}/role`, 'POST',
+          { role: nextRole });
+        setNotice(`${target.email} is now ${nextRole === 'admin' ? 'an administrator' : 'a member'} and has been signed out.`);
+        await reloadAdminConfig();
       } else if (action === 'toggle-disabled' && target) {
         await adminRequest(`/api/horizon/admin/users/${target.id}/disabled`, 'POST',
           { disabled: !target.disabled });
@@ -1004,6 +1010,12 @@ export default function HorizonApp() {
                           onClick={() => void adminAction('reset-link', person)}>
                           Reset link
                         </button>
+                        {person.id !== home.user.id && (
+                          <button className="hz-link"
+                            onClick={() => void adminAction('toggle-role', person)}>
+                            {person.role === 'admin' ? 'Make member' : 'Make admin'}
+                          </button>
+                        )}
                         {person.id !== home.user.id && (
                           <button className="hz-link"
                             onClick={() => void adminAction('toggle-disabled', person)}>

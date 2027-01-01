@@ -22,7 +22,7 @@ const json = (cookie, body) => ({
 });
 
 test('v0.10 polish: workspaces, app access, QR, calendar, integrations, preferences', async (t) => {
-  assert.equal(VERSION, '0.10.2');
+  assert.equal(VERSION, '0.10.3');
   const appServer = createServer((req, res) => {
     res.writeHead(req.url === '/api/health' ? 200 : 404, { 'content-type': 'application/json' });
     res.end('{"ok":true}');
@@ -236,6 +236,56 @@ test('v0.10 polish: workspaces, app access, QR, calendar, integrations, preferen
   res = await fetch(`${base}/api/auth/totp/confirm`, json(adminCookie, { code: totpCode(body.secret) }));
   assert.equal(res.status, 200);
 
+  // People roles (v0.10.3): promote/demote in Settings > People.
+  // Member cannot change roles; invalid role and self-change refused;
+  // same role is an unchanged no-op; a real change signs them out.
+  res = await fetch(`${base}/api/horizon/admin/users/${memberId}/role`,
+    json(memberCookie, { role: 'admin' }));
+  assert.equal(res.status, 403);
+  res = await fetch(`${base}/api/horizon/admin/users/${memberId}/role`,
+    json(adminCookie, { role: 'owner' }));
+  assert.equal(res.status, 400);
+  res = await fetch(`${base}/api/horizon/admin/users/${adminId}/role`,
+    json(adminCookie, { role: 'member' }));
+  assert.equal(res.status, 400);
+  res = await fetch(`${base}/api/horizon/admin/users/${memberId}/role`,
+    json(adminCookie, { role: 'member' }));
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).unchanged, true);
+  res = await fetch(`${base}/api/horizon/admin/users/nope/role`,
+    json(adminCookie, { role: 'admin' }));
+  assert.equal(res.status, 404);
+  res = await fetch(`${base}/api/horizon/admin/users/${memberId}/role`,
+    json(adminCookie, { role: 'admin' }));
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).user.role, 'admin');
+  // Promoted person's old session is revoked; fresh login is admin.
+  res = await fetch(`${base}/api/horizon/home`, { headers: { cookie: memberCookie } });
+  assert.equal(res.status, 401);
+  res = await fetch(`${base}/api/auth/login`, json('', {
+    email: 'member@example.com', password: 'temporary-pass-1',
+  }));
+  assert.equal(res.status, 200);
+  const promotedCookie = res.headers.get('set-cookie').split(';')[0];
+  res = await fetch(`${base}/api/horizon/home`, { headers: { cookie: promotedCookie } });
+  assert.equal((await res.json()).user.role, 'admin');
+  // Demote back: signed out again, fresh login is member, and a member
+  // still cannot reach admin routes.
+  res = await fetch(`${base}/api/horizon/admin/users/${memberId}/role`,
+    json(adminCookie, { role: 'member' }));
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).user.role, 'member');
+  res = await fetch(`${base}/api/horizon/home`, { headers: { cookie: promotedCookie } });
+  assert.equal(res.status, 401);
+  res = await fetch(`${base}/api/auth/login`, json('', {
+    email: 'member@example.com', password: 'temporary-pass-1',
+  }));
+  const demotedCookie = res.headers.get('set-cookie').split(';')[0];
+  res = await fetch(`${base}/api/horizon/home`, { headers: { cookie: demotedCookie } });
+  assert.equal((await res.json()).user.role, 'member');
+  res = await fetch(`${base}/api/horizon/admin/workspaces`, json(demotedCookie, { name: 'Nope2' }));
+  assert.equal(res.status, 403);
+
   // Delete workspace guard: cannot delete the last one.
   res = await fetch(`${base}/api/horizon/admin/workspaces/${acme.id}`, {
     method: 'DELETE', headers: { cookie: adminCookie },
@@ -271,6 +321,8 @@ test('polish UI: collapsible sidebar, auto-fit, top calendar/profile/workspace, 
   assert.match(app, /Workspaces &amp; app access/);
   assert.match(app, /Per-person app access/);
   assert.match(app, /Test connection/);
+  assert.match(app, /Make admin/);
+  assert.match(app, /Make member/);
   assert.match(app, /Add event/);
   assert.match(app, /Two-factor QR code/);
   // Auto-fit breakpoints.
