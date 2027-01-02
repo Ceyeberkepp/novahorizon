@@ -927,7 +927,9 @@ export default function HorizonApp() {
             const Icon = TILE_ICONS[tile.kind] || LayoutGrid;
             return (
               <button key={tile.kind} className="hz-nav-item" title={tile.name} onClick={() => { setMobileNavOpen(false); void launch(tile); }}>
-                <Icon size={19} /> <span className="hz-nav-label">{tile.name}</span>
+                {tile.kind === 'horussupport'
+                  ? <img src="/nova-support-logo.svg" alt="" width={19} height={19} />
+                  : <Icon size={19} />} <span className="hz-nav-label">{tile.name}</span>
               </button>
             );
           })}
@@ -1828,7 +1830,9 @@ export default function HorizonApp() {
                           <button key={tile.kind} type="button" className="hz-quick-item"
                             onClick={() => void launch(tile)}>
                             <span className={`hz-tile-icon hz-tile-icon-${tile.kind}`}>
-                              <Icon size={20} />
+                              {tile.kind === 'horussupport'
+                                ? <img src="/nova-support-logo.svg" alt="" width={20} height={20} />
+                                : <Icon size={20} />}
                             </span>
                             <span>{tile.name}{tile.locked ? ' (locked)' : ''}</span>
                           </button>
@@ -2300,7 +2304,7 @@ export default function HorizonApp() {
                           const Icon = TILE_ICONS[tile.kind] || LayoutGrid;
                           return (
                             <button key={tile.kind} className={`hz-tile${tile.locked ? ' hz-tile-locked' : ''}`} onClick={() => { setMobileNavOpen(false); void launch(tile); }}>
-                              <span className={`hz-tile-icon hz-tile-icon-${tile.kind}`}><Icon size={26} /></span>
+                              <span className={`hz-tile-icon hz-tile-icon-${tile.kind}`}>{tile.kind === 'horussupport' ? <img src="/nova-support-logo.svg" alt="" width={26} height={26} /> : <Icon size={26} />}</span>
                               <span className="hz-tile-text">
                                 <span className="hz-tile-name">{tile.name}{tile.locked ? <> <Lock size={15} /></> : ''}</span>
                                 <span className="hz-tile-detail">
@@ -2453,7 +2457,7 @@ export default function HorizonApp() {
                           const Icon = TILE_ICONS[item.kind] || LayoutGrid;
                           return (
                             <div key={item.kind} className="hz-panel hz-integration">
-                              <h2><span className={`hz-tile-icon hz-tile-icon-${item.kind}`}><Icon size={20} /></span>
+                              <h2><span className={`hz-tile-icon hz-tile-icon-${item.kind}`}>{item.kind === 'horussupport' ? <img src="/nova-support-logo.svg" alt="" width={20} height={20} /> : <Icon size={20} />}</span>
                                 {item.name}</h2>
                               <p className="hz-muted">
                                 <span className={`hz-status-dot hz-status-${item.status}`} aria-hidden="true" />
@@ -2498,7 +2502,7 @@ export default function HorizonApp() {
                           </div>
                         ))}
                         <p className="hz-muted">
-                          Cyverax Horus Shield protects the suite; HorusSupport is
+                          Cyverax Horus Shield protects the suite; Nova Support is
                           ticketing. Configure addresses, SSO launch paths,
                           status paths, mail, workspaces, and per-person app
                           access in Settings.

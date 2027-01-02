@@ -16,7 +16,7 @@ const DAY = 24 * 3600 * 1000;
 const iso = (ms) => new Date(ms).toISOString();
 
 test('v0.11.4 billing units: lifecycle derivation, validation, usage', () => {
-  assert.equal(VERSION, '0.11.6');
+  assert.equal(VERSION, '0.11.7');
   // No record = legacy behavior: not configured, allowed, no attention.
   const legacy = effectiveBilling({ id: 'default', billing: null }, NOW);
   assert.equal(legacy.status, 'not_configured');
