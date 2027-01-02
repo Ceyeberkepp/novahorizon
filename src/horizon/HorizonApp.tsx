@@ -151,6 +151,24 @@ export default function HorizonApp() {
   const [memberPassword, setMemberPassword] = useState('');
   const [memberRole, setMemberRole] = useState('member');
   const [priceInputs, setPriceInputs] = useState<Record<string, string>>({});
+  const [billingForm, setBillingForm] = useState<any>({
+    status: 'not_configured', trialEndsAt: '', currentPeriodStart: '',
+    currentPeriodEnd: '', cancelAtPeriodEnd: false, note: '',
+  });
+  // Keep the master billing editor in step with the loaded record
+  // (v0.11.4); dates edit as UTC calendar days.
+  useEffect(() => {
+    if (!billing) return;
+    const day = (iso: string | null) => (iso ? iso.slice(0, 10) : '');
+    setBillingForm({
+      status: billing.storedStatus || 'not_configured',
+      trialEndsAt: day(billing.trialEndsAt),
+      currentPeriodStart: day(billing.currentPeriodStart),
+      currentPeriodEnd: day(billing.currentPeriodEnd),
+      cancelAtPeriodEnd: Boolean(billing.cancelAtPeriodEnd),
+      note: billing.note || '',
+    });
+  }, [billing?.tenantId, billing?.updatedAt, billing?.storedStatus]);
 
   const loadHome = useCallback(async () => {
     const res = await fetch('/api/horizon/home');
@@ -336,6 +354,19 @@ export default function HorizonApp() {
         setNotice(data.envOverride
           ? 'Saved, but HORIZON_DEPLOYMENT_MODE in the environment overrides this setting.'
           : `Deployment mode: ${data.deploymentMode}.`);
+      } else if (action === 'save-billing' && billing) {
+        const start = (d: string) => (d ? `${d}T00:00:00.000Z` : null);
+        const end = (d: string) => (d ? `${d}T23:59:59.999Z` : null);
+        const data = await adminRequest(
+          `/api/horizon/admin/billing/${billing.tenantId}`, 'PUT', {
+            status: billingForm.status,
+            trialEndsAt: end(billingForm.trialEndsAt),
+            currentPeriodStart: start(billingForm.currentPeriodStart),
+            currentPeriodEnd: end(billingForm.currentPeriodEnd),
+            cancelAtPeriodEnd: billingForm.cancelAtPeriodEnd,
+            note: billingForm.note,
+          });
+        setNotice(`Billing for ${billing.tenantName}: ${String(data.billing.status).replaceAll('_', ' ')}. ${data.billing.detail}`);
       } else if (action === 'provision-retry' && target) {
         const data = await adminRequest(
           `/api/horizon/provisioning/${target.kind}/retry`, 'POST',
@@ -2039,20 +2070,99 @@ export default function HorizonApp() {
                   : (
                     <>
                       <div className="hz-health-row"><span>Status</span>
-                        <span className="hz-muted">Not configured</span></div>
+                        <span className="hz-muted">
+                          {String(billing.status).replaceAll('_', ' ')}
+                          {billing.allowed ? '' : ' · launches blocked'}
+                        </span></div>
                       <div className="hz-health-row"><span>Tenant</span>
                         <span className="hz-muted">{billing.tenantName}</span></div>
                       <div className="hz-health-row"><span>Plan</span>
                         <span className="hz-muted">{billing.planName}</span></div>
                       <div className="hz-health-row"><span>Price</span>
                         <span className="hz-muted">{billing.priceLabel || 'Not set'}</span></div>
+                      {billing.trialEndsAt && (
+                        <div className="hz-health-row"><span>Trial ends</span>
+                          <span className="hz-muted">{billing.trialEndsAt.slice(0, 10)}</span></div>
+                      )}
+                      {billing.currentPeriodEnd && (
+                        <div className="hz-health-row"><span>Period ends</span>
+                          <span className="hz-muted">
+                            {billing.currentPeriodEnd.slice(0, 10)}
+                            {billing.cancelAtPeriodEnd ? ' · cancels then' : ''}
+                          </span></div>
+                      )}
                       <div className="hz-health-row"><span>Seats</span>
                         <span className="hz-muted">
-                          {billing.seatsUsed}{billing.seatsLimit ? ` of ${billing.seatsLimit}` : ' (unlimited)'}
+                          {billing.usage.seats.used}
+                          {billing.usage.seats.limit ? ` of ${billing.usage.seats.limit}` : ' (unlimited)'}
+                          {billing.usage.seats.overLimit ? ' · over plan limit' : ''}
+                        </span></div>
+                      <div className="hz-health-row"><span>Workspaces</span>
+                        <span className="hz-muted">
+                          {billing.usage.workspaces.used}
+                          {billing.usage.workspaces.limit ? ` of ${billing.usage.workspaces.limit}` : ' (unlimited)'}
+                          {billing.usage.workspaces.overLimit ? ' · over plan limit' : ''}
+                        </span></div>
+                      <div className="hz-health-row"><span>Apps entitled</span>
+                        <span className="hz-muted">
+                          {billing.usage.appsEntitled} of {billing.usage.appsTotal}
+                          {' · '}{billing.usage.provisioned} provisioned
                         </span></div>
                       <div className="hz-health-row"><span>Invoices</span>
-                        <span className="hz-muted">None — billing is not configured yet.</span></div>
+                        <span className="hz-muted">None — no payment provider is connected.</span></div>
                       <p className="hz-muted">{billing.detail}</p>
+                      {home.user.isMaster && (
+                        <>
+                          <h3>Manage billing (master only)</h3>
+                          <p className="hz-muted">
+                            Manual/offline billing only — no provider, no
+                            invented price. Not configured leaves this
+                            tenant unrestricted. An expired trial or a
+                            canceled subscription blocks app launches;
+                            past due keeps access and flags attention.
+                          </p>
+                          <label className="hz-field"><span>Status</span>
+                            <select aria-label="Billing status"
+                              value={billingForm.status}
+                              onChange={(e) => setBillingForm((prev: any) => ({
+                                ...prev, status: e.target.value }))}>
+                              <option value="not_configured">Not configured (unrestricted)</option>
+                              <option value="trialing">Trialing</option>
+                              <option value="active">Active</option>
+                              <option value="past_due">Past due</option>
+                              <option value="canceled">Canceled</option>
+                            </select></label>
+                          <label className="hz-field"><span>Trial ends (UTC date)</span>
+                            <input type="date" value={billingForm.trialEndsAt}
+                              onChange={(e) => setBillingForm((prev: any) => ({
+                                ...prev, trialEndsAt: e.target.value }))} /></label>
+                          <label className="hz-field"><span>Period start (UTC date)</span>
+                            <input type="date" value={billingForm.currentPeriodStart}
+                              onChange={(e) => setBillingForm((prev: any) => ({
+                                ...prev, currentPeriodStart: e.target.value }))} /></label>
+                          <label className="hz-field"><span>Period end (UTC date)</span>
+                            <input type="date" value={billingForm.currentPeriodEnd}
+                              onChange={(e) => setBillingForm((prev: any) => ({
+                                ...prev, currentPeriodEnd: e.target.value }))} /></label>
+                          <label className="hz-field"><span>Cancel at period end</span>
+                            <input type="checkbox"
+                              checked={billingForm.cancelAtPeriodEnd}
+                              onChange={(e) => setBillingForm((prev: any) => ({
+                                ...prev, cancelAtPeriodEnd: e.target.checked }))} /></label>
+                          <label className="hz-field">
+                            <span>Operator note (master only, never shown to tenant)</span>
+                            <input value={billingForm.note}
+                              placeholder="e.g. pays by invoice"
+                              onChange={(e) => setBillingForm((prev: any) => ({
+                                ...prev, note: e.target.value }))} /></label>
+                          <div className="hz-security-actions">
+                            <button className="hz-primary hz-primary-inline"
+                              onClick={() => void depthAction('save-billing')}>
+                              Save billing
+                            </button>
+                          </div>
+                        </>
+                      )}
                     </>
                   )}
               </section>
