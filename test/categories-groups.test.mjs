@@ -81,8 +81,8 @@ test('v0.11.6 integration: NovaEcoms honest provision/SSO/suspend, groups gate, 
     env: {
       SESSION_SECRET: 'test-secret-0116',
       HORIZON_DEPLOYMENT_MODE: 'cloud',
-      HORIZON_APP_NOVAEComS_URL: appUrl,
-      HORIZON_APP_NOVAEComS_SSO_SECRET: 'ecoms-shared-secret',
+      HORIZON_APP_NOVAECOMS_URL: appUrl,
+      HORIZON_APP_NOVAECOMS_SSO_SECRET: 'ecoms-shared-secret',
     },
   });
   t.after(() => server.close());
@@ -135,6 +135,13 @@ test('v0.11.6 integration: NovaEcoms honest provision/SSO/suspend, groups gate, 
     'master invisible in roster');
   ({ res } = await call(base, plain, 'GET', '/api/horizon/admin/config'));
   assert.equal(res.status, 403, 'no permission, no admin config');
+
+  // Workspace inside Shop Co; lead switches so launch/provisioning
+  // bind to that tenant, not the legacy default.
+  ({ body } = await call(base, master, 'POST',
+    '/api/horizon/admin/workspaces', { name: 'Shop HQ', tenantId: tenant.id }));
+  await call(base, lead, 'POST', '/api/horizon/workspaces/active',
+    { workspaceId: body.workspace.id });
 
   // NovaEcoms launch: entitled, SSO handoff issued, provisioning
   // honestly not_configured (no provision path configured).
