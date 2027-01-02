@@ -62,6 +62,16 @@ docker run -d --name nova-horizon -p 3000:3000 \
 
 ## Zoho-like depth (v0.11, app contract v0.11.1)
 
+v0.11.4 adds the billing lifecycle: the master administrator manages a
+per-tenant manual subscription record in **Billing** (trialing with a
+trial end date, active with a period, past due, canceled, cancel at
+period end, master-only operator note) with real seat/workspace/app
+usage against plan limits. An expired trial or a canceled subscription
+blocks app launches and provisioning retries server-side and flags
+Needs attention; past due keeps access. There is still no payment
+provider and no invoices, and prices stay operator-set labels. A
+tenant with no billing record is not configured and unrestricted,
+exactly as before — upgrading locks nobody out.
 v0.11.3 completes the app registry: **NovaEcoms** and **NovaCloud**
 join the launcher/entitlements, and the Horus tile carries its public
 name **Cyverax Horus Shield**. Cyverax Horus Shield, NexusRMM,
@@ -103,8 +113,10 @@ nav on mobile, right Needs attention / Suite health panels preserved.
   endpoint; states are honest (`provisioned`, `not_configured`,
   `failed`, `not_available_self_hosted`). Self-hosted instances
   cannot auto-provision.
-- **Billing:** honest placeholder — not configured, no provider, no
-  invoices, until billing is connected.
+- **Billing:** master-managed manual subscription lifecycle
+  (trial/active/past-due/canceled) gating launches, real usage vs plan
+  limits; no payment provider and no invoices until one is connected,
+  no invented prices.
 - **Upgrade:** existing instances join a legacy default tenant with
   no plan assigned (unrestricted) until the master admin assigns one;
   nobody loses apps on upgrade. No schema migration.

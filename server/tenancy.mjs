@@ -7,6 +7,8 @@
 // deliberately assigns a plan). No invented prices: a plan price is
 // null ("Not set") until the operator configures a label.
 
+import { cleanBilling } from './billing.mjs';
+
 export const PLAN_IDS = ['free', 'premium', 'enterprise'];
 export const TENANT_ROLES = ['tenant_admin', 'member', 'viewer'];
 export const PROVISION_STATES = [
@@ -152,6 +154,9 @@ export function cleanTenant(raw, allKinds) {
     appOverrides: Object.fromEntries(allKinds
       .filter((k) => typeof raw.appOverrides?.[k] === 'boolean')
       .map((k) => [k, raw.appOverrides[k]])),
+    // Manual subscription record (v0.11.4); null = not configured,
+    // unrestricted exactly as before billing existed.
+    billing: cleanBilling(raw.billing),
   };
 }
 
@@ -186,11 +191,18 @@ export const visibleTenants = (tenants, user) => (isMaster(user)
  */
 export function launchDecision({
   tenant, plans, allKinds, kind, appConfigured, deploymentMode,
-  provisionRecord,
+  provisionRecord, billing,
 }) {
   if (tenant && tenant.status === 'suspended') {
     return { allowed: false, status: 403,
       error: `${tenant.name} is suspended. Ask the master administrator.` };
+  }
+  // Billing gate (v0.11.4): only a master-saved record can block
+  // (expired trial / canceled / period ended with cancel scheduled).
+  // No record derives allowed=true, so legacy tenants never lock out.
+  if (billing && !billing.allowed) {
+    return { allowed: false, status: 403, code: 'billing_blocked',
+      error: billing.detail };
   }
   if (!appEntitled(tenant, plans, allKinds, kind)) {
     const ent = entitlementsFor(tenant, plans, allKinds);

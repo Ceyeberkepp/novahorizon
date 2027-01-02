@@ -32,8 +32,11 @@ import {
   effectivePlans, entitlementsFor, isMaster, launchDecision, slugify,
   tenantRoleOf, visibleTenants,
 } from './tenancy.mjs';
+import {
+  effectiveBilling, usageSummary, validateBillingInput,
+} from './billing.mjs';
 
-export const VERSION = '0.11.3';
+export const VERSION = '0.11.4';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -465,8 +468,8 @@ export async function createHorizonServer(options = {}) {
         slug: 'default', planId: null, status: 'active',
         memberRoles: Object.fromEntries(users
           .filter((u) => !isMaster(u)).map((u) => [u.id, 'member'])),
-        appOverrides: {}, createdAt: new Date().toISOString(),
-        createdBy: null,
+        appOverrides: {}, billing: null,
+        createdAt: new Date().toISOString(), createdBy: null,
       }, ...tenants];
       await store.setSetting('tenants', tenants);
     }
@@ -499,6 +502,7 @@ export async function createHorizonServer(options = {}) {
       workspaceCount: workspaces
         .filter((w) => (w.tenantId || 'default') === tenant.id).length,
       appOverrides: tenant.appOverrides || {},
+      billing: effectiveBilling(tenant),
       entitlements: ent,
     };
   };
@@ -1378,7 +1382,8 @@ export async function createHorizonServer(options = {}) {
                   || (deployment === 'cloud' ? 'not_started'
                     : 'not_available_self_hosted'),
                 launchable: t.launchable && entitled
-                  && tenant?.status !== 'suspended' };
+                  && tenant?.status !== 'suspended'
+                  && effectiveBilling(tenant).allowed };
             });
           await recordProbes(tiles);
           const history = await loadHistory();
@@ -1413,6 +1418,12 @@ export async function createHorizonServer(options = {}) {
             needsAttention.push({ severity: r.status === 'failed' ? 'high' : 'medium',
               title: `${SUITE_APPS.find(([k]) => k === r.kind)?.[1] || r.kind} provisioning ${r.status.replaceAll('_', ' ')}`,
               detail: r.detail });
+          }
+          const homeBilling = effectiveBilling(tenant);
+          if (homeBilling.attention) {
+            needsAttention.push({ severity: homeBilling.allowed ? 'medium' : 'high',
+              title: `${tenant.name} billing: ${homeBilling.status.replaceAll('_', ' ')}`,
+              detail: homeBilling.detail });
           }
           if (tenant?.status === 'suspended') {
             needsAttention.push({ severity: 'high', title: `${tenant.name} is suspended`,
@@ -1500,6 +1511,7 @@ export async function createHorizonServer(options = {}) {
             tenant, plans, allKinds: ALL_KINDS, kind,
             appConfigured: Boolean(config[kind].url),
             deploymentMode: deployment, provisionRecord: existing,
+            billing: effectiveBilling(tenant),
           });
           if (!decision.allowed) {
             await audit(user, tenant.id, 'launch.denied',
@@ -2351,7 +2363,7 @@ export async function createHorizonServer(options = {}) {
                 (r) => ['failed', 'not_configured'].includes(r.status)).length,
             },
             provisioning: records,
-            billing: { configured: false, status: 'not_configured',
+            billing: { ...effectiveBilling(tenant),
               planName: ent.planName, priceLabel: ent.priceLabel },
             recentAudit: auditRows,
           });
@@ -2392,7 +2404,7 @@ export async function createHorizonServer(options = {}) {
           }
           const tenant = {
             id: newId(), name, slug, planId, status: 'active',
-            memberRoles, appOverrides: {},
+            memberRoles, appOverrides: {}, billing: null,
             createdAt: new Date().toISOString(), createdBy: user.id,
           };
           tenants.push(tenant);
@@ -2648,6 +2660,11 @@ export async function createHorizonServer(options = {}) {
           if (!appEntitled(tenant, plans, ALL_KINDS, kind)) {
             return send(res, 403, { error: 'That app is not in this tenant\'s plan.' });
           }
+          const retryBilling = effectiveBilling(tenant);
+          if (!retryBilling.allowed) {
+            return send(res, 403, { error: retryBilling.detail,
+              code: 'billing_blocked' });
+          }
           if ((await deploymentMode()) !== 'cloud') {
             return send(res, 501, { error: 'Auto-provisioning is cloud-only; this instance is self-hosted.' });
           }
@@ -2663,16 +2680,50 @@ export async function createHorizonServer(options = {}) {
             return send(res, 404, { error: 'Tenant not found.' });
           }
           const ent = entitlementsFor(tenant, plans, ALL_KINDS);
+          const billing = effectiveBilling(tenant);
+          const usage = usageSummary({
+            tenant, entitlements: ent,
+            workspaces: await loadWorkspaces(),
+            provisionRecords: await loadProvisioning(),
+            entitledKinds: ALL_KINDS.filter(
+              (k) => appEntitled(tenant, plans, ALL_KINDS, k)),
+            allKinds: ALL_KINDS,
+          });
           return send(res, 200, {
-            configured: false, status: 'not_configured', provider: null,
+            ...billing, provider: null,
+            isMaster: isMaster(user),
             tenantId: tenant.id, tenantName: tenant.name,
             planId: ent.planId, planName: ent.planName,
             priceLabel: ent.priceLabel, // null = not set, never invented
-            seatsUsed: Object.keys(tenant.memberRoles || {}).length,
-            seatsLimit: ent.limits.seats,
-            invoices: [],
-            detail: 'Billing is not configured on this Horizon instance yet. No payment provider is connected and no invoices exist. The master administrator sets plan price labels in Plans & Entitlements.',
+            seatsUsed: usage.seats.used, seatsLimit: usage.seats.limit,
+            usage, invoices: [],
+            // Operator note is master-only, never tenant-visible.
+            note: isMaster(user) ? (tenant.billing?.note || '') : undefined,
+            detail: `${billing.detail} No payment provider is connected and no invoices exist; billing is managed manually by the master administrator. Plan price labels are set in Plans & Entitlements.`,
           });
+        }
+        const billingMatch = url.pathname.match(
+          /^\/api\/horizon\/admin\/billing\/([^/]+)$/);
+        if (billingMatch && req.method === 'PUT') {
+          if (!adminOnly()) return;
+          const body = await readJson(req);
+          const { error, record } = validateBillingInput(body);
+          if (error) return send(res, 400, { error });
+          const { tenants, plans } = await loadTenancy();
+          const tenant = tenants.find(
+            (t) => t.id === decodeURIComponent(billingMatch[1]));
+          if (!tenant) return send(res, 404, { error: 'Tenant not found.' });
+          tenant.billing = record ? {
+            ...record, updatedAt: new Date().toISOString(),
+            updatedBy: user.id,
+          } : null;
+          await saveTenants(tenants);
+          const billing = effectiveBilling(tenant);
+          await audit(user, tenant.id, 'billing.updated',
+            `${billing.status} allowed=${billing.allowed}`);
+          return send(res, 200, { ok: true, billing,
+            tenant: publicTenant(tenant, plans, user,
+              await loadWorkspaces()) });
         }
 
         // One visibility rule for the audit JSON and its CSV export
