@@ -33,7 +33,7 @@ import {
   tenantRoleOf, visibleTenants,
 } from './tenancy.mjs';
 
-export const VERSION = '0.11.1';
+export const VERSION = '0.11.2';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -2673,27 +2673,64 @@ export async function createHorizonServer(options = {}) {
           });
         }
 
-        if (route === 'GET /api/horizon/audit') {
-          const { tenants, plans, tenant } = await tenantFromQuery();
-          const limit = Math.min(500, Math.max(1,
-            Number(url.searchParams.get('limit')) || 100));
+        // One visibility rule for the audit JSON and its CSV export
+        // (v0.11.2): master sees all (or one tenant), a tenant admin
+        // sees only their tenant when the plan includes the audit
+        // log, everyone else sees only their own entries.
+        const visibleAudit = async () => {
+          const { plans, tenant } = await tenantFromQuery();
           const rows = (await store.getSetting('auditLog')) || [];
-          let visible;
           if (isMaster(user)) {
-            visible = url.searchParams.get('tenantId')
+            return { visible: url.searchParams.get('tenantId')
               ? rows.filter((r) => r.tenantId === url.searchParams.get('tenantId'))
-              : rows;
-          } else if (tenant && canAdminTenant(tenant, user)) {
+              : rows };
+          }
+          if (tenant && canAdminTenant(tenant, user)) {
             const ent = entitlementsFor(tenant, plans, ALL_KINDS);
             if (!ent.features.auditLog) {
-              return send(res, 403, { code: 'not_entitled',
-                error: `The audit log is not included in the ${ent.planName} plan.` });
+              return { error: { code: 'not_entitled',
+                error: `The audit log is not included in the ${ent.planName} plan.` } };
             }
-            visible = rows.filter((r) => r.tenantId === tenant.id);
-          } else {
-            visible = rows.filter((r) => r.actorId === user.id);
+            return { visible: rows.filter((r) => r.tenantId === tenant.id) };
           }
+          return { visible: rows.filter((r) => r.actorId === user.id) };
+        };
+
+        if (route === 'GET /api/horizon/audit') {
+          const limit = Math.min(500, Math.max(1,
+            Number(url.searchParams.get('limit')) || 100));
+          const { visible, error } = await visibleAudit();
+          if (error) return send(res, 403, error);
           return send(res, 200, { entries: visible.slice(-limit).reverse() });
+        }
+
+        if (route === 'GET /api/horizon/audit.csv') {
+          // Audit CSV export (v0.11.2): every entry the caller may
+          // already see in the audit log (same visibility rule,
+          // newest first), allowlisted fields only, formula-safe.
+          // Exporting launches, provisions and changes nothing.
+          const { visible, error } = await visibleAudit();
+          if (error) return send(res, 403, error);
+          const cell = (v) => {
+            let text = v === null || v === undefined ? '' : String(v);
+            if (/^[\s\uFEFF]*[=+\-@\t\r|%]/.test(text)) text = `'${text}`;
+            return `"${text.replace(/"/g, '""')}"`;
+          };
+          const headers = ['ID', 'At', 'Actor Email', 'Tenant ID', 'Action', 'Detail'];
+          const rows = [...visible].reverse()
+            .map((r) => [r.id, r.at, r.actorEmail || '', r.tenantId || '',
+              r.action, r.detail || '']);
+          const csv = '\uFEFF' + [headers, ...rows]
+            .map((row) => row.map(cell).join(',')).join('\r\n') + '\r\n';
+          await activity(user, 'security', 'Audit CSV exported',
+            `${rows.length} entries`);
+          res.writeHead(200, {
+            'content-type': 'text/csv; charset=utf-8',
+            'content-disposition': 'attachment; filename="nova-horizon-audit.csv"',
+            'cache-control': 'no-store',
+            'x-total-count': String(rows.length),
+          });
+          return res.end(csv);
         }
 
         if (route === 'GET /api/horizon/users-roles') {

@@ -12,7 +12,7 @@ import {
 } from '../server/monitor.mjs';
 
 test('v0.8 monitor units: history, uptime, transitions, pruning, signing', () => {
-  assert.equal(VERSION, '0.11.1');
+  assert.equal(VERSION, '0.11.2');
   const baseMs = Date.now();
   const at = (min) => new Date(baseMs - min * 60000).toISOString();
   const tile = (status, min, latencyMs = 10) => historyEntry(

@@ -2116,6 +2116,23 @@ export default function HorizonApp() {
                   and people changes. Master sees all; a tenant admin sees
                   only their tenant (when the plan includes the audit log).
                 </p>
+                <p>
+                  <button type="button" className="hz-link"
+                    onClick={async () => {
+                      try {
+                        const res = await fetch('/api/horizon/audit.csv');
+                        if (!res.ok) throw new Error('Audit export failed. Please try again.');
+                        const blob = await res.blob();
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url; a.download = 'nova-horizon-audit.csv'; a.click();
+                        URL.revokeObjectURL(url);
+                        setNotice('Audit CSV downloaded — only entries you can already see.');
+                      } catch (err: any) {
+                        setNotice(err?.message || 'Audit export failed. Please try again.');
+                      }
+                    }}>Export audit CSV</button>
+                </p>
                 {auditEntries.length === 0
                   ? <p className="hz-muted">No audit entries visible yet.</p>
                   : auditEntries.slice(0, 50).map((entry: any) => (
