@@ -43,7 +43,7 @@ export function defaultPlans(allKinds) {
     },
     enterprise: {
       id: 'enterprise', name: 'Enterprise', priceLabel: null,
-      description: 'Every Nova app including Eye of Horus and NexusRMM.',
+      description: 'Every Nova app including Cyverax Horus Shield, NexusRMM, NovaEcoms and NovaCloud infrastructure.',
       apps: apps(allKinds, allKinds),
       features: {
         ssoHandoff: true, auditLog: true, embeddedLaunch: true,

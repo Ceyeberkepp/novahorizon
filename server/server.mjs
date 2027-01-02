@@ -33,7 +33,7 @@ import {
   tenantRoleOf, visibleTenants,
 } from './tenancy.mjs';
 
-export const VERSION = '0.11.2';
+export const VERSION = '0.11.3';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -57,11 +57,13 @@ export const TERMS = {
 // until Settings saves a value. Unconfigured tiles are honest
 // not-configured, never invented online states.
 export const SUITE_APPS = [
-  ['horus', 'Eye of Horus'],
+  ['horus', 'Cyverax Horus Shield'],
   ['nexusrmm', 'NexusRMM'],
   ['horussupport', 'HorusSupport'],
   ['nexuscrm', 'Nexus CRM'],
   ['novamdm', 'NovaMDM'],
+  ['novaecoms', 'NovaEcoms'],
+  ['novacloud', 'NovaCloud'],
   ['workspace', 'Nexus Workspace'],
   ['novamail', 'NovaMail'],
   ['sites', 'Nova Sites'],
@@ -2256,7 +2258,7 @@ export async function createHorizonServer(options = {}) {
           return send(res, 200, {
             product: 'Nova Horizon', version: VERSION,
             tagline: 'Endless solutions. Endless support.',
-            note: 'Own instance running on NovaCloud infrastructure, separate from the NovaCloud console. One account for every Nova app, protected by Eye of Horus.',
+            note: 'Own instance running on NovaCloud infrastructure, separate from the NovaCloud console. One account for every Nova app, protected by Cyverax Horus Shield.',
           });
         }
 

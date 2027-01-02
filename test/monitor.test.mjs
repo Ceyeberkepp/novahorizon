@@ -12,11 +12,11 @@ import {
 } from '../server/monitor.mjs';
 
 test('v0.8 monitor units: history, uptime, transitions, pruning, signing', () => {
-  assert.equal(VERSION, '0.11.2');
+  assert.equal(VERSION, '0.11.3');
   const baseMs = Date.now();
   const at = (min) => new Date(baseMs - min * 60000).toISOString();
   const tile = (status, min, latencyMs = 10) => historyEntry(
-    { kind: 'horus', name: 'Eye of Horus', status, latencyMs,
+    { kind: 'horus', name: 'Cyverax Horus Shield', status, latencyMs,
       httpStatus: status === 'online' ? 200 : null, checkedAt: at(min) });
   assert.equal(historyEntry({ kind: 'x', status: 'not-configured' }), null);
 
@@ -42,7 +42,7 @@ test('v0.8 monitor units: history, uptime, transitions, pruning, signing', () =>
   assert.equal(empty.checks, 0);
   assert.equal(empty.uptimePct, null, 'no checks means no invented uptime');
 
-  const old = [{ kind: 'horus', name: 'Eye of Horus', status: 'online',
+  const old = [{ kind: 'horus', name: 'Cyverax Horus Shield', status: 'online',
     latencyMs: 1, httpStatus: 200,
     checkedAt: new Date(Date.now() - 31 * 24 * 3600 * 1000).toISOString() }];
   assert.equal(pruneHistory(old).length, 0, 'history older than 30 days prunes');
