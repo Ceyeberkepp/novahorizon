@@ -62,6 +62,14 @@ docker run -d --name nova-horizon -p 3000:3000 \
 
 ## Zoho-like depth (v0.11, app contract v0.11.1)
 
+v0.11.3 completes the app registry: **NovaEcoms** and **NovaCloud**
+join the launcher/entitlements, and the Horus tile carries its public
+name **Cyverax Horus Shield**. Cyverax Horus Shield, NexusRMM,
+NovaEcoms and NovaCloud infrastructure are enterprise-plan
+entitlements (free/premium tenants see them locked; master overrides
+still win). Tiles stay honest not-configured until an admin sets each
+app URL/secret in Settings — registering an app invents no online
+state and no SSO contract the app does not implement yet.
 v0.11.2 adds audit CSV export (`GET /api/horizon/audit.csv`, **Export
 audit CSV** in Activity): every audit entry the caller may already
 see — master all/one tenant, tenant admin only their tenant when the

@@ -12,14 +12,21 @@ import {
 } from '../server/tenancy.mjs';
 
 const KINDS = ['horus', 'nexusrmm', 'horussupport', 'nexuscrm', 'novamdm',
-  'workspace', 'novamail', 'sites', 'lightnas'];
+  'novaecoms', 'novacloud', 'workspace', 'novamail', 'sites', 'lightnas'];
 
 test('v0.11 tenancy units: plans, no invented prices, gating order', () => {
-  assert.equal(VERSION, '0.11.2');
+  assert.equal(VERSION, '0.11.3');
   const plans = defaultPlans(KINDS);
   for (const plan of Object.values(plans)) assert.equal(plan.priceLabel, null);
   assert.equal(plans.free.apps.horus, false);
   assert.equal(plans.enterprise.apps.horus, true);
+  // v0.11.3 registry: Cyverax Horus Shield, NexusRMM, NovaEcoms and
+  // NovaCloud infrastructure are enterprise-only entitlements.
+  for (const kind of ['horus', 'nexusrmm', 'novaecoms', 'novacloud']) {
+    assert.equal(plans.free.apps[kind], false, kind);
+    assert.equal(plans.premium.apps[kind], false, kind);
+    assert.equal(plans.enterprise.apps[kind], true, kind);
+  }
   // Legacy tenant (no plan) is unrestricted; assigned plan gates.
   const legacy = { id: 'default', planId: null, appOverrides: {} };
   assert.equal(entitlementsFor(legacy, plans, KINDS).unrestricted, true);

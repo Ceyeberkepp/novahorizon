@@ -417,7 +417,7 @@ test('v0.4 deep status: app attention/metrics, NovaCloud summary, token never ex
   assert.equal(horus.attention, 3);
   assert.equal(horus.metrics.endpoints, 42);
   assert.equal(horus.metrics.note.length, 60); // bounded
-  assert.ok(body.needsAttention.some((x) => /Eye of Horus reports 3/.test(x.title)));
+  assert.ok(body.needsAttention.some((x) => /Cyverax Horus Shield reports 3/.test(x.title)));
   assert.equal(body.infrastructure.summary.vms, 5);
   assert.equal(body.infrastructure.summary.containers, 7);
   assert.ok(body.suiteHealth.some((x) => x.label === 'NovaCloud infrastructure' && /5 VMs/.test(x.value)));
@@ -439,5 +439,5 @@ test('v0.4 deep status: app attention/metrics, NovaCloud summary, token never ex
     body: JSON.stringify({ apps: { horus: { url: appUrl, health: '/api/health', statusPath: 'https://evil.example/x' } } }),
   });
   assert.equal(res.status, 400);
-  assert.equal(VERSION, '0.11.2');
+  assert.equal(VERSION, '0.11.3');
 });

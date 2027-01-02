@@ -12,9 +12,9 @@
 // native functionality added on top in their shells.
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  Bell, Building2, CalendarDays, ChevronDown, CreditCard, Eye, EyeOff, FileText, FolderOpen,
+  Bell, Building2, CalendarDays, ChevronDown, Cloud, CreditCard, Eye, EyeOff, FileText, FolderOpen,
   HardDrive, Headphones, Home, Lock, LogOut, Mail, MonitorSmartphone, Network, PanelLeft, Plug,
-  Rocket, ScrollText, Search, Server, Settings, ShieldCheck, Trash2, UserRound, Users,
+  Rocket, ScrollText, Search, Server, Settings, ShieldCheck, ShoppingBag, Trash2, UserRound, Users,
   LayoutGrid, Menu, X,
 } from 'lucide-react';
 import { NOVA_HORIZON_LOGO } from './logo';
@@ -61,8 +61,8 @@ interface HorizonHome {
 
 const TILE_ICONS: Record<string, React.ComponentType<{ size?: number }>> = {
   horus: Eye, nexusrmm: Network, horussupport: Headphones, nexuscrm: Users,
-  novamdm: MonitorSmartphone, workspace: LayoutGrid, novamail: Mail,
-  sites: FolderOpen, lightnas: HardDrive,
+  novamdm: MonitorSmartphone, novaecoms: ShoppingBag, novacloud: Cloud,
+  workspace: LayoutGrid, novamail: Mail, sites: FolderOpen, lightnas: HardDrive,
 };
 
 function greeting(): string {
@@ -764,7 +764,7 @@ export default function HorizonApp() {
               Back to sign in
             </button>
           )}
-          <p className="hz-muted hz-small">One account for every Nova app, protected by Eye of Horus.</p>
+          <p className="hz-muted hz-small">One account for every Nova app, protected by Cyverax Horus Shield.</p>
         </form>
       </div>
     );
@@ -2259,7 +2259,7 @@ export default function HorizonApp() {
                           </div>
                         ))}
                         <p className="hz-muted">
-                          Eye of Horus protects the suite; HorusSupport is
+                          Cyverax Horus Shield protects the suite; HorusSupport is
                           ticketing. Configure addresses, SSO launch paths,
                           status paths, mail, workspaces, and per-person app
                           access in Settings.
