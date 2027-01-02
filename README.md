@@ -62,6 +62,11 @@ docker run -d --name nova-horizon -p 3000:3000 \
 
 ## Zoho-like depth (v0.11, app contract v0.11.1)
 
+v0.11.2 adds audit CSV export (`GET /api/horizon/audit.csv`, **Export
+audit CSV** in Activity): every audit entry the caller may already
+see — master all/one tenant, tenant admin only their tenant when the
+plan includes the audit log, everyone else only their own —
+allowlisted fields, formula-safe; exporting changes nothing.
 v0.11.1 delivers the SSO handoff token to apps in the URL fragment and propagates tenant suspend/reactivate to provisioned apps. NovaMDM v0.58 and Nexus CRM v0.61 implement the full app-side contract (see `docs/SSO-HANDOFF.md`); other suite apps do not yet.
 
 

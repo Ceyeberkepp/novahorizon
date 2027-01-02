@@ -15,7 +15,7 @@ const KINDS = ['horus', 'nexusrmm', 'horussupport', 'nexuscrm', 'novamdm',
   'workspace', 'novamail', 'sites', 'lightnas'];
 
 test('v0.11 tenancy units: plans, no invented prices, gating order', () => {
-  assert.equal(VERSION, '0.11.1');
+  assert.equal(VERSION, '0.11.2');
   const plans = defaultPlans(KINDS);
   for (const plan of Object.values(plans)) assert.equal(plan.priceLabel, null);
   assert.equal(plans.free.apps.horus, false);
@@ -234,6 +234,26 @@ test('v0.11 cloud: tenants isolated, plan gates launch, first click provisions, 
   assert.ok(body.entries.length > 0);
   assert.ok(body.entries.every((e) => e.tenantId === acme.id));
   assert.ok(body.entries.some((e) => e.action === 'launch'));
+
+  // Audit CSV export (v0.11.2): same visibility as the JSON log —
+  // Acme admin exports only Acme rows; master exports all.
+  const acmeCsvRes = await fetch(`${base}/api/horizon/audit.csv?tenantId=${acme.id}`,
+    { headers: { cookie: acmeCookie } });
+  assert.equal(acmeCsvRes.status, 200);
+  assert.match(acmeCsvRes.headers.get('content-disposition') || '',
+    /nova-horizon-audit\.csv/);
+  const acmeCsv = await acmeCsvRes.text();
+  assert.ok(acmeCsv.includes('"ID","At","Actor Email","Tenant ID","Action","Detail"'), acmeCsv);
+  assert.ok(acmeCsv.includes(`"${acme.id}"`), acmeCsv);
+  assert.ok(!acmeCsv.includes(`"${globex.id}"`), 'no other tenant in export');
+  const masterCsvRes = await fetch(`${base}/api/horizon/audit.csv`,
+    { headers: { cookie: master } });
+  assert.equal(masterCsvRes.status, 200);
+  const masterCsv = await masterCsvRes.text();
+  assert.ok(masterCsv.includes(`"${acme.id}"`) && masterCsv.includes(`"${globex.id}"`),
+    'master exports every tenant');
+  const anonCsv = await fetch(`${base}/api/horizon/audit.csv`);
+  assert.equal(anonCsv.status, 401);
 
   // Dashboard counts are real.
   ({ body } = await call(base, acmeCookie, 'GET',
