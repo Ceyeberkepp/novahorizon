@@ -587,3 +587,76 @@ button.hz-avatar { border: 0; }
   .hz-embed-frame { height: calc(100dvh - 300px); min-height: 340px; }
   .hz-quick-item { min-height: 52px; }
 }
+
+/* ===== Suite design direction (2027-01-02): flat, modern, smooth windows,
+   Apple HIG. Shared layer appended verbatim to every suite app.
+   Preserves approved logos, layouts, sidebars, panels and brand colours;
+   desktop and mobile layouts stay separate and untouched. This layer only
+   adds: system typography rendering, a visible keyboard focus ring,
+   smooth-but-quiet interaction motion, reduced-motion / reduced-
+   transparency / forced-colours respect, and flat window primitives
+   (.hig-*) for new windows. Spec: docs/DESIGN-HIG.md. */
+:root {
+  --hig-radius-window: 16px;
+  --hig-radius-card: 12px;
+  --hig-radius-control: 8px;
+  --hig-separator: rgba(60, 60, 67, 0.16);
+  --hig-focus: #0a84ff;
+  --hig-ease: cubic-bezier(0.32, 0.72, 0, 1);
+  --hig-duration: 180ms;
+}
+html {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+body { letter-spacing: -0.01em; }
+button, a, input, select, textarea, [role="button"] {
+  -webkit-tap-highlight-color: transparent;
+}
+a, button, [role="button"] { touch-action: manipulation; }
+:focus-visible {
+  outline: 2px solid var(--hig-focus);
+  outline-offset: 2px;
+}
+::selection { background: rgba(10, 132, 255, 0.28); }
+@media (prefers-reduced-motion: no-preference) {
+  button, a, [role="button"], input, select, textarea {
+    transition: background-color var(--hig-duration) var(--hig-ease),
+      border-color var(--hig-duration) var(--hig-ease),
+      color var(--hig-duration) var(--hig-ease),
+      opacity var(--hig-duration) var(--hig-ease),
+      transform var(--hig-duration) var(--hig-ease);
+  }
+  button:not(:disabled):active, [role="button"]:active { transform: scale(0.98); }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  *, *::before, *::after { backdrop-filter: none !important; -webkit-backdrop-filter: none !important; }
+}
+@media (forced-colors: active) {
+  :focus-visible { outline-color: Highlight; }
+}
+/* Flat window primitives for new windows/dialogs (not retrofitted onto
+   approved layouts): opaque content surface, hairline separator, one soft
+   shadow, continuous-feeling radius. Glass/translucency belongs only to
+   the functional layer (sidebar/toolbar), never to content cards. */
+.hig-window {
+  border-radius: var(--hig-radius-window);
+  border: 1px solid var(--hig-separator);
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.16), 0 2px 8px rgba(0, 0, 0, 0.08);
+}
+.hig-card {
+  border-radius: var(--hig-radius-card);
+  border: 1px solid var(--hig-separator);
+  box-shadow: none;
+}
+.hig-toolbar { border-bottom: 1px solid var(--hig-separator); }
+.hig-separator { border: 0; border-top: 1px solid var(--hig-separator); }
