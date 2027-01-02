@@ -661,3 +661,33 @@ a, button, [role="button"] { touch-action: manipulation; }
 }
 .hig-toolbar { border-bottom: 1px solid var(--hig-separator); }
 .hig-separator { border: 0; border-top: 1px solid var(--hig-separator); }
+
+/* v0.11.6 categories + groups: flat modern smooth windows (Apple HIG),
+   sidebar/right panels/logo A one-line wordmark preserved; desktop and
+   mobile layouts stay separate. */
+.hz-categories { display: flex; flex-direction: column; gap: 26px; min-width: 0; }
+.hz-category { min-width: 0; }
+.hz-category-title {
+  font-size: 15px; font-weight: 600; letter-spacing: -0.01em;
+  margin: 0 2px 12px; opacity: 0.82;
+}
+.hz-group {
+  border: 1px solid var(--hig-separator, rgba(60,60,67,0.16));
+  border-radius: var(--hig-radius-card, 12px);
+  padding: 16px 18px; margin: 14px 0;
+}
+.hz-group h3 { margin: 0 0 6px; font-size: 16px; letter-spacing: -0.01em; }
+.hz-check { flex-direction: row; align-items: center; justify-content: space-between; gap: 16px; }
+@media (prefers-reduced-motion: no-preference) {
+  .hz-tile, .hz-panel, .hz-group {
+    transition: transform var(--hig-duration, 180ms) var(--hig-ease, ease),
+      box-shadow var(--hig-duration, 180ms) var(--hig-ease, ease),
+      border-color var(--hig-duration, 180ms) var(--hig-ease, ease);
+  }
+  .hz-tile:hover { transform: translateY(-2px); }
+}
+@media (max-width: 768px) {
+  .hz-categories { gap: 20px; }
+  .hz-category-title { font-size: 14px; margin-bottom: 10px; }
+  .hz-group { padding: 14px; }
+}

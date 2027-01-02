@@ -34,12 +34,20 @@ interface Tile {
     lastChangeAt: string | null; consecutiveFailures: number } | null;
   entitled?: boolean; locked?: boolean; planName?: string;
   embeddable?: boolean; provisionState?: string;
+  category?: string; categoryLabel?: string;
 }
+// Launcher categories (v0.11.6), server is source of truth on tiles.
+const APP_CATEGORY_ORDER = [
+  ['security', 'Security'], ['it-operations', 'IT Operations'],
+  ['business', 'Business'], ['commerce', 'Commerce'],
+  ['finance', 'Finance'], ['collaboration', 'Collaboration'],
+] as const;
 type HorizonTab = 'home' | 'apps' | 'tenants' | 'plans' | 'users'
   | 'provisioning' | 'billing' | 'activity' | 'health' | 'calendar'
   | 'integrations' | 'app';
 interface HorizonHome {
-  user: { id: string; email: string; displayName: string; role: string; isMaster?: boolean };
+  user: { id: string; email: string; displayName: string; role: string; isMaster?: boolean; permissions?: string[]; groups?: string[] };
+  categories?: Array<{ id: string; label: string; apps: string[] }>;
   deploymentMode?: string; tenant?: any; tenants?: Array<any>;
   workspaceName: string | null;
   workspaces?: Array<any>;
@@ -151,6 +159,8 @@ export default function HorizonApp() {
   const [memberName, setMemberName] = useState('');
   const [memberPassword, setMemberPassword] = useState('');
   const [memberRole, setMemberRole] = useState('member');
+  const [groupName, setGroupName] = useState('');
+  const [groupDesc, setGroupDesc] = useState('');
   const [priceInputs, setPriceInputs] = useState<Record<string, string>>({});
   const [billingForm, setBillingForm] = useState<any>({
     status: 'not_configured', trialEndsAt: '', currentPeriodStart: '',
@@ -600,6 +610,26 @@ export default function HorizonApp() {
         setNotice(`Connection test: ${data.integration.name} is ${data.integration.status}. ${data.integration.detail}`);
         const res = await fetch('/api/horizon/integrations');
         if (res.ok) setIntegrations(await res.json());
+      } else if (action === 'create-group') {
+        await adminRequest('/api/horizon/admin/groups', 'POST', {
+          name: groupName, description: groupDesc,
+          permissions: [], memberIds: [],
+        });
+        setGroupName(''); setGroupDesc('');
+        setNotice('Group created. Choose its permissions and members, then Save group.');
+        await reloadAdminConfig();
+      } else if (action === 'save-group' && target) {
+        await adminRequest(`/api/horizon/admin/groups/${target.id}`, 'PUT', {
+          name: target.name, description: target.description || '',
+          permissions: target.permissions || [],
+          memberIds: target.memberIds || [],
+        });
+        setNotice(`Group ${target.name} saved. Permissions apply immediately.`);
+        await reloadAdminConfig(); await loadHome();
+      } else if (action === 'delete-group' && target) {
+        await adminRequest(`/api/horizon/admin/groups/${target.id}`, 'DELETE', {});
+        setNotice(`Group ${target.name} deleted. Its permissions no longer apply.`);
+        await reloadAdminConfig(); await loadHome();
       } else if (action === 'toggle-role' && target) {
         const nextRole = target.role === 'admin' ? 'member' : 'admin';
         await adminRequest(`/api/horizon/admin/users/${target.id}/role`, 'POST',
@@ -710,7 +740,8 @@ export default function HorizonApp() {
   const visibleTiles = useMemo(() => {
     if (!home) return [];
     const q = search.trim().toLowerCase();
-    return q ? home.tiles.filter((t) => t.name.toLowerCase().includes(q)) : home.tiles;
+    return q ? home.tiles.filter((t) => t.name.toLowerCase().includes(q)
+      || (t.categoryLabel || '').toLowerCase().includes(q)) : home.tiles;
   }, [home, search]);
 
   if (authState === 'loading') {
@@ -1285,6 +1316,10 @@ export default function HorizonApp() {
                       <span className="hz-muted">
                         {person.role}{person.disabled ? ' · disabled' : ''}
                         {person.termsAccepted ? '' : ' · terms pending'}
+                        {person.groups?.length
+                          ? ` · groups: ${person.groups.map((g: any) => g.name).join(', ')}` : ''}
+                        {person.permissions?.length
+                          ? ` · permissions: ${person.permissions.join(', ')}` : ''}
                       </span>
                       <span className="hz-security-actions">
                         <button className="hz-link"
@@ -1335,6 +1370,86 @@ export default function HorizonApp() {
                     <button className="hz-primary hz-primary-inline"
                       onClick={() => void adminAction('add-person')}>
                       Add person
+                    </button>
+                  </div>
+                </div>
+                <div className="hz-panel">
+                  <h2><ShieldCheck size={17} /> Groups &amp; permissions</h2>
+                  <p className="hz-muted">
+                    Groups grant permissions server-side. The master
+                    administrator holds every permission and is never a
+                    group member. Role changes stay master-only.
+                  </p>
+                  {(adminConfig.groups || []).length === 0 && (
+                    <p className="hz-muted">No groups yet. Create one below.</p>
+                  )}
+                  {(adminConfig.groups || []).map((group: any) => (
+                    <div key={group.id} className="hz-group">
+                      <h3>{group.name}</h3>
+                      {group.description
+                        && <p className="hz-muted">{group.description}</p>}
+                      <p className="hz-muted">Permissions</p>
+                      {(adminConfig.permissions || []).map((perm: any) => (
+                        <label className="hz-field hz-check" key={perm.id}>
+                          <span>{perm.label} ({perm.id})</span>
+                          <input type="checkbox"
+                            checked={(group.permissions || []).includes(perm.id)}
+                            onChange={(e) => setAdminConfig((prev: any) => ({
+                              ...prev,
+                              groups: prev.groups.map((g: any) => (g.id === group.id
+                                ? { ...g, permissions: e.target.checked
+                                  ? [...(g.permissions || []), perm.id]
+                                  : (g.permissions || []).filter((p: string) => p !== perm.id) }
+                                : g)),
+                            }))} />
+                        </label>
+                      ))}
+                      <p className="hz-muted">Members</p>
+                      {(adminConfig.users || [])
+                        .filter((person: any) => !person.isMaster)
+                        .map((person: any) => (
+                          <label className="hz-field hz-check" key={person.id}>
+                            <span>{person.displayName} · {person.email}</span>
+                            <input type="checkbox"
+                              checked={(group.memberIds || []).includes(person.id)}
+                              onChange={(e) => setAdminConfig((prev: any) => ({
+                                ...prev,
+                                groups: prev.groups.map((g: any) => (g.id === group.id
+                                  ? { ...g, memberIds: e.target.checked
+                                    ? [...(g.memberIds || []), person.id]
+                                    : (g.memberIds || []).filter((id: string) => id !== person.id) }
+                                  : g)),
+                              }))} />
+                          </label>
+                        ))}
+                      <div className="hz-security-actions">
+                        <button className="hz-primary hz-primary-inline"
+                          onClick={() => void adminAction('save-group',
+                            (adminConfig.groups || []).find((g: any) => g.id === group.id))}>
+                          Save group
+                        </button>
+                        <button className="hz-link"
+                          onClick={() => void adminAction('delete-group', group)}>
+                          Delete group
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                  <label className="hz-field">
+                    <span>New group name</span>
+                    <input value={groupName} autoComplete="off"
+                      placeholder="e.g. Support leads"
+                      onChange={(e) => setGroupName(e.target.value)} />
+                  </label>
+                  <label className="hz-field">
+                    <span>New group description</span>
+                    <input value={groupDesc} autoComplete="off"
+                      onChange={(e) => setGroupDesc(e.target.value)} />
+                  </label>
+                  <div className="hz-security-actions">
+                    <button className="hz-primary hz-primary-inline"
+                      onClick={() => void adminAction('create-group')}>
+                      Create group
                     </button>
                   </div>
                 </div>
@@ -2171,31 +2286,44 @@ export default function HorizonApp() {
 
             {tab === 'apps' && (
               <section className="hz-home-layout" aria-label="Apps">
-               <div className="hz-grid">
-                {visibleTiles.map((tile) => {
-                  const Icon = TILE_ICONS[tile.kind] || LayoutGrid;
+               <div className="hz-categories">
+                {APP_CATEGORY_ORDER.map(([categoryId, categoryLabel]) => {
+                  const categoryTiles = visibleTiles.filter(
+                    (tile) => (tile.category || 'business') === categoryId);
+                  if (!categoryTiles.length) return null;
                   return (
-                    <button key={tile.kind} className={`hz-tile${tile.locked ? ' hz-tile-locked' : ''}`} onClick={() => { setMobileNavOpen(false); void launch(tile); }}>
-                      <span className={`hz-tile-icon hz-tile-icon-${tile.kind}`}><Icon size={26} /></span>
-                      <span className="hz-tile-text">
-                        <span className="hz-tile-name">{tile.name}{tile.locked ? <> <Lock size={15} /></> : ''}</span>
-                        <span className="hz-tile-detail">
-                          <span className={`hz-status-dot hz-status-${tile.status}`} aria-hidden="true" />
-                          {tile.locked
-                            ? `Not in the ${tile.planName || 'current'} plan — view Plans & Entitlements`
-                            : tile.detail}
-                          {!tile.locked && tile.provisionState
-                            && tile.provisionState !== 'provisioned'
-                            && tile.provisionState !== 'not_available_self_hosted'
-                            ? ` · provisioning ${tile.provisionState.replaceAll('_', ' ')}` : ''}
-                          {typeof tile.attention === 'number' && tile.attention > 0
-                            ? ` · ${tile.attention} needing attention` : ''}
-                          {tile.history && tile.history.checks >= 2
-                            && typeof tile.history.uptimePct === 'number'
-                            ? ` · ${tile.history.uptimePct}% up (${tile.history.checks} checks)` : ''}
-                        </span>
-                      </span>
-                    </button>
+                    <section key={categoryId} className="hz-category"
+                      aria-label={`${categoryLabel} apps`}>
+                      <h2 className="hz-category-title">{categoryLabel}</h2>
+                      <div className="hz-grid">
+                        {categoryTiles.map((tile) => {
+                          const Icon = TILE_ICONS[tile.kind] || LayoutGrid;
+                          return (
+                            <button key={tile.kind} className={`hz-tile${tile.locked ? ' hz-tile-locked' : ''}`} onClick={() => { setMobileNavOpen(false); void launch(tile); }}>
+                              <span className={`hz-tile-icon hz-tile-icon-${tile.kind}`}><Icon size={26} /></span>
+                              <span className="hz-tile-text">
+                                <span className="hz-tile-name">{tile.name}{tile.locked ? <> <Lock size={15} /></> : ''}</span>
+                                <span className="hz-tile-detail">
+                                  <span className={`hz-status-dot hz-status-${tile.status}`} aria-hidden="true" />
+                                  {tile.locked
+                                    ? `Not in the ${tile.planName || 'current'} plan — view Plans & Entitlements`
+                                    : tile.detail}
+                                  {!tile.locked && tile.provisionState
+                                    && tile.provisionState !== 'provisioned'
+                                    && tile.provisionState !== 'not_available_self_hosted'
+                                    ? ` · provisioning ${tile.provisionState.replaceAll('_', ' ')}` : ''}
+                                  {typeof tile.attention === 'number' && tile.attention > 0
+                                    ? ` · ${tile.attention} needing attention` : ''}
+                                  {tile.history && tile.history.checks >= 2
+                                    && typeof tile.history.uptimePct === 'number'
+                                    ? ` · ${tile.history.uptimePct}% up (${tile.history.checks} checks)` : ''}
+                                </span>
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </section>
                   );
                 })}
                 {visibleTiles.length === 0 && (

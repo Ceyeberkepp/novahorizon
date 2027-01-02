@@ -28,15 +28,17 @@ import {
   historyEntry, signWebhookBody, summarizeHistory,
 } from './monitor.mjs';
 import {
-  PLAN_IDS, TENANT_ROLES, appEntitled, canAdminTenant, cleanTenant,
-  effectivePlans, entitlementsFor, isMaster, launchDecision, slugify,
-  tenantRoleOf, visibleTenants,
+  APP_CATEGORIES, PERMISSIONS, PERMISSION_IDS, PLAN_IDS, TENANT_ROLES,
+  appEntitled, canAdminTenant, categoryForKind, cleanGroups, cleanTenant,
+  effectivePlans, entitlementsFor, groupsForUser, hasPermission, isMaster,
+  launchDecision, masterIdsOf, permissionsForUser, slugify, tenantRoleOf,
+  visibleTenants, visibleUsersFor,
 } from './tenancy.mjs';
 import {
   effectiveBilling, usageSummary, validateBillingInput,
 } from './billing.mjs';
 
-export const VERSION = '0.11.5';
+export const VERSION = '0.11.6';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -59,19 +61,21 @@ export const TERMS = {
 // (HORIZON_APP_<KIND>_URL, optional _HEALTH path) is the bootstrap fallback
 // until Settings saves a value. Unconfigured tiles are honest
 // not-configured, never invented online states.
+// Third element is the launcher category (v0.11.6); categoryForKind in
+// tenancy.mjs is the single source the tiles/admin/provisioning read.
 export const SUITE_APPS = [
-  ['horus', 'Cyverax Horus Shield'],
-  ['nexusrmm', 'NexusRMM'],
-  ['horussupport', 'HorusSupport'],
-  ['nexuscrm', 'Nexus CRM'],
-  ['novamdm', 'NovaMDM'],
-  ['novaecoms', 'NovaEcoms'],
-  ['ledgerlens', 'LedgerLens'],
-  ['novacloud', 'NovaCloud'],
-  ['workspace', 'Nexus Workspace'],
-  ['novamail', 'NovaMail'],
-  ['sites', 'Nova Sites'],
-  ['lightnas', 'LightNas'],
+  ['horus', 'Cyverax Horus Shield', 'security'],
+  ['nexusrmm', 'NexusRMM', 'it-operations'],
+  ['horussupport', 'HorusSupport', 'business'],
+  ['nexuscrm', 'Nexus CRM', 'business'],
+  ['novamdm', 'NovaMDM', 'it-operations'],
+  ['novaecoms', 'NovaEcoms', 'commerce'],
+  ['ledgerlens', 'LedgerLens', 'finance'],
+  ['novacloud', 'NovaCloud', 'it-operations'],
+  ['workspace', 'Nexus Workspace', 'collaboration'],
+  ['novamail', 'NovaMail', 'collaboration'],
+  ['sites', 'Nova Sites', 'collaboration'],
+  ['lightnas', 'LightNas', 'it-operations'],
 ];
 
 const b64url = (buf) => Buffer.from(buf).toString('base64url');
@@ -419,14 +423,18 @@ export async function createHorizonServer(options = {}) {
     if (typeof workspace.appAccess?.[kind] === 'boolean') return workspace.appAccess[kind];
     return true;
   };
-  const publicWorkspace = (w, user) => ({
+  // Master invisibility: hiddenIds (master ids, for non-master
+  // viewers) are removed from member lists/counts and per-user access.
+  const publicWorkspace = (w, user, hiddenIds = new Set()) => ({
     id: w.id, name: w.name, description: w.description,
     tenantId: w.tenantId || 'default',
-    createdAt: w.createdAt, memberIds: w.memberIds,
-    memberCount: w.memberIds.length,
+    createdAt: w.createdAt,
+    memberIds: w.memberIds.filter((id) => !hiddenIds.has(id)),
+    memberCount: w.memberIds.filter((id) => !hiddenIds.has(id)).length,
     appAccess: Object.fromEntries(SUITE_APPS.map(([kind]) => [
       kind, typeof w.appAccess?.[kind] === 'boolean' ? w.appAccess[kind] : true])),
-    userAppAccess: w.userAppAccess || {},
+    userAppAccess: Object.fromEntries(Object.entries(w.userAppAccess || {})
+      .filter(([id]) => !hiddenIds.has(id))),
     enabledApps: SUITE_APPS.filter(([kind]) => appEnabledFor(w, user, kind))
       .map(([kind]) => kind),
   });
@@ -481,6 +489,22 @@ export async function createHorizonServer(options = {}) {
     const saved = await store.getSetting('provisioning');
     return Array.isArray(saved) ? saved : [];
   }
+  // Groups & permissions (v0.11.6), persisted like tenancy: no schema
+  // migration, a pre-v0.11.6 instance simply has no groups yet.
+  const loadGroups = async () => cleanGroups(
+    await store.getSetting('groups'));
+  const saveGroups = (groups) => store.setSetting('groups', groups);
+  const hiddenMasterIdsFor = async (viewer) => (isMaster(viewer)
+    ? new Set() : masterIdsOf(await store.listUsers()));
+  const publicGroup = (group, users) => ({
+    ...group,
+    members: group.memberIds.map((id) => {
+      const member = users.find((u) => u.id === id);
+      return member && !isMaster(member) ? {
+        id, email: member.email, displayName: member.displayName,
+      } : null;
+    }).filter(Boolean),
+  });
   // Tenant-scoped audit log (separate from the legacy activity feed,
   // which has no tenant column). Capped; newest kept.
   async function audit(user, tenantId, action, detail = '') {
@@ -620,8 +644,18 @@ export async function createHorizonServer(options = {}) {
     if ((await deploymentMode()) !== 'cloud') return results;
     const config = await suiteConfig();
     const records = await loadProvisioning();
+    // Provisioned apps get the lifecycle call; apps whose provisioning
+    // never completed (e.g. NovaEcoms not configured yet) are reported
+    // honestly instead of silently skipped. The launch gate blocks
+    // either way.
     for (const record of records.filter(
-      (r) => r.tenantId === tenant.id && r.status === 'provisioned')) {
+      (r) => r.tenantId === tenant.id
+        && ['provisioned', 'not_configured', 'failed'].includes(r.status))) {
+      if (record.status !== 'provisioned') {
+        results.push({ kind: record.kind, ok: false,
+          detail: `Provisioning is ${record.status.replaceAll('_', ' ')}; app-side ${action} not sent. Horizon launches are blocked while suspended.` });
+        continue;
+      }
       const cfg = config[record.kind];
       if (!cfg?.url || !cfg.provisionPath) {
         results.push({ kind: record.kind, ok: false,
@@ -690,7 +724,10 @@ export async function createHorizonServer(options = {}) {
 
   async function probeTile(kind, name, config, refresh = false) {
     const { url, health, sso, launchPath, statusPath } = config[kind];
-    const base = { kind, name, ssoConfigured: Boolean(sso && launchPath),
+    const category = categoryForKind(kind);
+    const base = { kind, name, category: category.id,
+      categoryLabel: category.label,
+      ssoConfigured: Boolean(sso && launchPath),
       deepStatusConfigured: Boolean(statusPath) };
     if (!url) {
       return { ...base, status: 'not-configured', detail: 'Not configured on this Horizon instance yet.', launchable: false };
@@ -1437,15 +1474,24 @@ export async function createHorizonServer(options = {}) {
           if (user.role === 'admin' && novagate.configured && configured > 0 && ssoReady < configured) {
             needsAttention.push({ severity: 'medium', title: 'Finish SSO launch setup', detail: `${configured - ssoReady} configured app(s) have no NovaGate SSO launch path yet. Set each app's SSO launch path in Settings.` });
           }
+          const homeHidden = await hiddenMasterIdsFor(user);
+          const homeGroups = await loadGroups();
           return send(res, 200, {
-            user: publicUser(user),
+            user: { ...publicUser(user),
+              permissions: permissionsForUser(user, homeGroups),
+              groups: groupsForUser(user, homeGroups).map((g) => g.name) },
             workspaceName: active ? active.name : await workspaceNameFor(user),
-            workspaces: visible.map((w) => publicWorkspace(w, user)),
+            workspaces: visible.map((w) => publicWorkspace(w, user, homeHidden)),
+            categories: APP_CATEGORIES.map((c) => ({ ...c,
+              apps: tiles.filter((t) => t.category === c.id)
+                .map((t) => t.kind) })).filter((c) => c.apps.length),
             activeWorkspaceId: active ? active.id : null,
             preferences: await preferencesFor(user),
             disabledApps: SUITE_APPS
               .filter(([kind]) => !appEnabledFor(active, user, kind))
-              .map(([kind, name]) => ({ kind, name })),
+              .map(([kind, name]) => ({ kind, name,
+                category: categoryForKind(kind).id,
+                categoryLabel: categoryForKind(kind).label })),
             tagline: 'Endless solutions. Endless support.',
             deploymentMode: deployment,
             tenant: tenant ? publicTenant(tenant, plans, user,
@@ -1544,7 +1590,9 @@ export async function createHorizonServer(options = {}) {
           await audit(user, tenant.id, 'launch',
             `${kind} via ${mode}; provisioning ${provision.status}`);
           return send(res, 200, {
-            url: launchUrl, mode,
+            url: launchUrl, mode, kind,
+            category: categoryForKind(kind).id,
+            categoryLabel: categoryForKind(kind).label,
             embed: { allowed: embedAllowed, url: embedAllowed ? launchUrl : null,
               note: embedAllowed
                 ? 'Opens inside Horizon. If the app refuses framing, use Open full window.'
@@ -1576,35 +1624,76 @@ export async function createHorizonServer(options = {}) {
           }
           return true;
         };
+        // Group permission gate (v0.11.6): master always passes; a
+        // member passes only with the named permission from a group.
+        const requirePermission = async (permission) => {
+          if (isMaster(user)) return true;
+          if (hasPermission(user, permission, await loadGroups())) {
+            return true;
+          }
+          send(res, 403, { error: `You do not have the ${permission} permission. Ask the master administrator.` });
+          return false;
+        };
 
         if (route === 'GET /api/horizon/admin/config') {
-          if (!adminOnly()) return;
+          const configGroups = await loadGroups();
+          const myPermissions = permissionsForUser(user, configGroups);
+          if (!isMaster(user) && !myPermissions.length) {
+            return send(res, 403, { error: 'Only a Nova Horizon administrator can change setup.' });
+          }
           const config = await suiteConfig();
-          const users = await store.listUsers();
+          const allUsers = await store.listUsers();
+          const users = visibleUsersFor(user, allUsers);
           const tenancy = await loadTenancy();
           const allWorkspaces = await loadWorkspaces();
+          const configHidden = await hiddenMasterIdsFor(user);
           return send(res, 200, {
+            permissions: PERMISSIONS,
+            myPermissions,
+            categories: APP_CATEGORIES,
+            groups: (isMaster(user)
+              || myPermissions.includes('groups.manage'))
+              ? configGroups.map((g) => publicGroup(g, allUsers)) : [],
             workspaceName: await workspaceNameFor(user),
-            mail: smtpStatus((await mailRecord()).record, (await mailRecord()).source),
-            emailTemplates: Object.values(effectiveTemplates(
-              await store.getSetting(TEMPLATES_SETTING_KEY))),
+            // Mail/templates stay master-only; a group permission
+            // holder sees only the areas their permissions cover.
+            mail: isMaster(user)
+              ? smtpStatus((await mailRecord()).record, (await mailRecord()).source)
+              : { status: 'not_configured', configured: false,
+                detail: 'Mail settings are managed by the master administrator.' },
+            emailTemplates: isMaster(user)
+              ? Object.values(effectiveTemplates(
+                await store.getSetting(TEMPLATES_SETTING_KEY))) : [],
             monitoring: monitoringStatus(),
-            workspaces: (await loadWorkspaces()).map((w) => publicWorkspace(w, user)),
+            workspaces: (isMaster(user) ? allWorkspaces
+              : visibleWorkspaces(allWorkspaces, user, tenancy.tenants))
+              .map((w) => publicWorkspace(w, user, configHidden)),
             preferences: await preferencesFor(user),
             deploymentMode: await deploymentMode(),
-            tenants: tenancy.tenants.map((t) => publicTenant(
-              t, tenancy.plans, user, allWorkspaces)),
+            tenants: visibleTenants(tenancy.tenants, user)
+              .map((t) => publicTenant(t, tenancy.plans, user, allWorkspaces)),
             plans: tenancy.plans,
-            apps: SUITE_APPS.map(([kind, name]) => ({ kind, name, ...config[kind] })),
-            users: users.map((u) => ({
+            apps: (isMaster(user)
+              || myPermissions.includes('apps.configure'))
+              ? SUITE_APPS.map(([kind, name]) => ({ kind, name,
+                category: categoryForKind(kind).id,
+                categoryLabel: categoryForKind(kind).label,
+                ...config[kind] })) : [],
+            users: (isMaster(user)
+              || myPermissions.includes('users.manage')
+              || myPermissions.includes('groups.manage'))
+              ? users.map((u) => ({
               ...publicUser(u), createdAt: u.createdAt || null,
               termsAccepted: u.termsVersion === TERMS.version,
-            })),
+              groups: groupsForUser(u, configGroups)
+                .map((g) => ({ id: g.id, name: g.name })),
+              permissions: permissionsForUser(u, configGroups),
+            })) : [],
           });
         }
 
         if (route === 'PUT /api/horizon/admin/apps') {
-          if (!adminOnly()) return;
+          if (!(await requirePermission('apps.configure'))) return;
           const { apps } = await readJson(req);
           if (!apps || typeof apps !== 'object') {
             return send(res, 400, { error: 'Send the suite app configuration.' });
@@ -1653,7 +1742,10 @@ export async function createHorizonServer(options = {}) {
           const config = await suiteConfig();
           return send(res, 200, {
             ok: true,
-            apps: SUITE_APPS.map(([kind, name]) => ({ kind, name, ...config[kind] })),
+            apps: SUITE_APPS.map(([kind, name]) => ({ kind, name,
+              category: categoryForKind(kind).id,
+              categoryLabel: categoryForKind(kind).label,
+              ...config[kind] })),
           });
         }
 
@@ -1829,7 +1921,7 @@ export async function createHorizonServer(options = {}) {
         }
 
         if (route === 'POST /api/horizon/admin/users') {
-          if (!adminOnly()) return;
+          if (!(await requirePermission('users.manage'))) return;
           const { email, displayName, role, password } = await readJson(req);
           const cleanEmail = String(email || '').trim().toLowerCase();
           if (!cleanEmail.includes('@')) return send(res, 400, { error: 'Enter a valid email address.' });
@@ -1838,6 +1930,9 @@ export async function createHorizonServer(options = {}) {
           }
           if (!['admin', 'member'].includes(role || 'member')) {
             return send(res, 400, { error: 'Role must be admin or member.' });
+          }
+          if ((role || 'member') === 'admin' && !isMaster(user)) {
+            return send(res, 403, { error: 'Only the master administrator can create another administrator.' });
           }
           if (await store.getUserByLogin(cleanEmail)) {
             return send(res, 409, { error: 'That email already has a Nova Horizon account.' });
@@ -1880,9 +1975,15 @@ export async function createHorizonServer(options = {}) {
         const adminUserMatch = url.pathname.match(
           /^\/api\/horizon\/admin\/users\/([^/]+)\/(reset-link|disabled|role)$/);
         if (req.method === 'POST' && adminUserMatch) {
-          if (!adminOnly()) return;
+          if (!(await requirePermission('users.manage'))) return;
           const target = await store.getUserById(decodeURIComponent(adminUserMatch[1]));
-          if (!target) return send(res, 404, { error: 'Person not found.' });
+          if (!target || (!isMaster(user) && isMaster(target))) {
+            return send(res, 404, { error: 'Person not found.' });
+          }
+          // Role changes (promote/demote) stay master-only.
+          if (adminUserMatch[2] === 'role' && !isMaster(user)) {
+            return send(res, 403, { error: 'Only the master administrator can change roles.' });
+          }
           if (adminUserMatch[2] === 'role') {
             // v0.10.3: promote/demote in Settings > People. Role was
             // previously fixed at account creation. A role change
@@ -1945,6 +2046,95 @@ export async function createHorizonServer(options = {}) {
           return send(res, 200, { user: publicUser(updated) });
         }
 
+
+        // --- Groups & permissions (v0.11.6): master, or a
+        // groups.manage holder who may only grant permissions they
+        // themselves hold and may never add the master (invisible).
+        const validateGroupInput = async (body, existingId = null) => {
+          const name = String(body.name || '').trim().slice(0, 80);
+          if (!name) return { error: 'Give the group a name.' };
+          const groups = await loadGroups();
+          if (groups.some((g) => g.id !== existingId
+            && g.name.toLowerCase() === name.toLowerCase())) {
+            return { error: 'A group with that name already exists.' };
+          }
+          const permissions = [...new Set((Array.isArray(body.permissions)
+            ? body.permissions : []).map(String))];
+          if (permissions.some((p) => !PERMISSION_IDS.includes(p))) {
+            return { error: 'Unknown permission in group.' };
+          }
+          if (!isMaster(user)) {
+            const mine = permissionsForUser(user, groups);
+            if (permissions.some((p) => !mine.includes(p))) {
+              return { error: 'You can only grant permissions you hold yourself.' };
+            }
+          }
+          const allUsers = await store.listUsers();
+          const memberIds = [...new Set((Array.isArray(body.memberIds)
+            ? body.memberIds : []).map(String))];
+          for (const id of memberIds) {
+            const member = allUsers.find((u) => u.id === id);
+            if (!member) return { error: 'A group member was not found.' };
+            if (isMaster(member)) {
+              return { error: 'The master administrator cannot be added to a group.' };
+            }
+          }
+          return { groups, allUsers, value: {
+            name,
+            description: String(body.description || '').trim().slice(0, 300),
+            permissions, memberIds,
+          } };
+        };
+        if (route === 'GET /api/horizon/admin/groups') {
+          if (!(await requirePermission('groups.manage'))) return;
+          const allUsers = await store.listUsers();
+          return send(res, 200, { permissions: PERMISSIONS,
+            groups: (await loadGroups())
+              .map((g) => publicGroup(g, allUsers)) });
+        }
+        if (route === 'POST /api/horizon/admin/groups') {
+          if (!(await requirePermission('groups.manage'))) return;
+          const body = await readJson(req);
+          const { error, groups, allUsers, value } =
+            await validateGroupInput(body);
+          if (error) return send(res, 400, { error });
+          const group = { id: newId(), ...value,
+            createdAt: new Date().toISOString(), createdBy: user.id,
+            updatedAt: new Date().toISOString() };
+          groups.push(group);
+          await saveGroups(groups);
+          await audit(user, null, 'group.created',
+            `${group.name}: ${group.permissions.join(', ') || 'no permissions'}`);
+          return send(res, 201, { group: publicGroup(group, allUsers) });
+        }
+        const groupMatch = url.pathname.match(
+          /^\/api\/horizon\/admin\/groups\/([^/]+)$/);
+        if (groupMatch && ['PUT', 'DELETE'].includes(req.method)) {
+          if (!(await requirePermission('groups.manage'))) return;
+          const groups = await loadGroups();
+          const target = groups.find(
+            (g) => g.id === decodeURIComponent(groupMatch[1]));
+          if (!target) return send(res, 404, { error: 'Group not found.' });
+          if (req.method === 'DELETE') {
+            await saveGroups(groups.filter((g) => g.id !== target.id));
+            await audit(user, null, 'group.deleted', target.name);
+            return send(res, 200, { ok: true });
+          }
+          const body = await readJson(req);
+          const { error, allUsers, value } = await validateGroupInput(
+            { name: body.name ?? target.name,
+              description: body.description ?? target.description,
+              permissions: body.permissions ?? target.permissions,
+              memberIds: body.memberIds ?? target.memberIds }, target.id);
+          if (error) return send(res, 400, { error });
+          Object.assign(target, value,
+            { updatedAt: new Date().toISOString() });
+          await saveGroups(groups);
+          await audit(user, null, 'group.updated',
+            `${target.name}: ${target.permissions.join(', ') || 'no permissions'}; ${target.memberIds.length} member(s)`);
+          return send(res, 200, { group: publicGroup(target, allUsers) });
+        }
+
         // --- Workspaces: switch (any member), create/rename/delete and
         // per-workspace + per-user app access (admin).
         if (route === 'POST /api/horizon/workspaces/active') {
@@ -1957,9 +2147,10 @@ export async function createHorizonServer(options = {}) {
           prefs[user.id] = active.id;
           await store.setSetting('activeWorkspaceByUser', prefs);
           await activity(user, 'workspace', 'Switched workspace', active.name);
+          const switchHidden = await hiddenMasterIdsFor(user);
           return send(res, 200, {
             ok: true, activeWorkspaceId: active.id,
-            workspaces: visible.map((w) => publicWorkspace(w, user)),
+            workspaces: visible.map((w) => publicWorkspace(w, user, switchHidden)),
           });
         }
         if (route === 'POST /api/horizon/admin/workspaces') {
@@ -2002,8 +2193,12 @@ export async function createHorizonServer(options = {}) {
           await saveWorkspaces(list);
           await activity(user, 'workspace', 'Workspace created', cleanName);
           await audit(user, tenant.id, 'workspace.created', cleanName);
-          return send(res, 201, { workspace: publicWorkspace(created, user),
-            workspaces: list.map((w) => publicWorkspace(w, user)) });
+          const createHidden = await hiddenMasterIdsFor(user);
+          return send(res, 201, {
+            workspace: publicWorkspace(created, user, createHidden),
+            workspaces: (isMaster(user) ? list
+              : visibleWorkspaces(list, user, tenants))
+              .map((w) => publicWorkspace(w, user, createHidden)) });
         }
         const workspaceMatch = url.pathname.match(
           /^\/api\/horizon\/admin\/workspaces\/([^/]+)$/);
@@ -2103,10 +2298,13 @@ export async function createHorizonServer(options = {}) {
           const { visible, active } = await activeWorkspace(
             user, url.searchParams.get('workspaceId'));
           const visibleIds = new Set(visible.map((w) => w.id));
+          const calHidden = await hiddenMasterIdsFor(user);
           const events = (await loadCalendarEvents())
             .filter((e) => visibleIds.has(e.workspaceId)
               && (!active || e.workspaceId === active.id))
-            .sort((a, b) => String(a.start).localeCompare(String(b.start)));
+            .sort((a, b) => String(a.start).localeCompare(String(b.start)))
+            .map((e) => (calHidden.has(e.createdBy)
+              ? { ...e, createdBy: null, createdByName: null } : e));
           return send(res, 200, {
             workspaceId: active ? active.id : null, events,
             note: events.length ? '' : 'No events in this workspace yet. Add the first one.',
@@ -2344,8 +2542,10 @@ export async function createHorizonServer(options = {}) {
             .filter((r) => r.tenantId === tenant.id);
           const config = await suiteConfig();
           const ent = entitlementsFor(tenant, plans, ALL_KINDS);
+          const dashHidden = await hiddenMasterIdsFor(user);
           const auditRows = ((await store.getSetting('auditLog')) || [])
-            .filter((r) => isMaster(user) || r.tenantId === tenant.id)
+            .filter((r) => (isMaster(user) || r.tenantId === tenant.id)
+              && !dashHidden.has(r.actorId))
             .slice(-10).reverse();
           return send(res, 200, {
             deploymentMode: deployment,
@@ -2380,7 +2580,7 @@ export async function createHorizonServer(options = {}) {
           });
         }
         if (route === 'POST /api/horizon/admin/tenants') {
-          if (!adminOnly()) return;
+          if (!(await requirePermission('tenants.manage'))) return;
           const body = await readJson(req);
           const name = String(body.name || '').trim().slice(0, 120);
           if (!name) return send(res, 400, { error: 'Give the tenant organization a name.' });
@@ -2436,11 +2636,13 @@ export async function createHorizonServer(options = {}) {
             }).filter(Boolean),
             workspaces: (await loadWorkspaces())
               .filter((w) => (w.tenantId || 'default') === tenant.id)
-              .map((w) => publicWorkspace(w, user)),
+              .map((w) => publicWorkspace(w, user,
+                masterIdsOf(users).size && !isMaster(user)
+                  ? masterIdsOf(users) : new Set())),
           });
         }
         if (tenantMatch && req.method === 'PUT' && tenantMatch[1]) {
-          if (!adminOnly()) return;
+          if (!(await requirePermission('tenants.manage'))) return;
           const body = await readJson(req);
           const { tenants, plans } = await loadTenancy();
           const tenant = tenants.find(
@@ -2585,7 +2787,7 @@ export async function createHorizonServer(options = {}) {
           });
         }
         if (route === 'PUT /api/horizon/admin/plans') {
-          if (!adminOnly()) return;
+          if (!(await requirePermission('plans.manage'))) return;
           const { plans: input } = await readJson(req);
           if (!input || typeof input !== 'object') {
             return send(res, 400, { error: 'Send the plan configuration.' });
@@ -2627,6 +2829,8 @@ export async function createHorizonServer(options = {}) {
               const record = records.find(
                 (r) => r.tenantId === tenant.id && r.kind === kind);
               return { kind, name,
+                category: categoryForKind(kind).id,
+                categoryLabel: categoryForKind(kind).label,
                 entitled: appEntitled(tenant, plans, ALL_KINDS, kind),
                 configured: Boolean(config[kind].url),
                 provisionEndpointConfigured: Boolean(config[kind].provisionPath),
@@ -2651,7 +2855,9 @@ export async function createHorizonServer(options = {}) {
             .some((t) => t.id === tenant.id)) {
             return send(res, 404, { error: 'Tenant not found.' });
           }
-          if (!canAdminTenant(tenant, user)) {
+          if (!canAdminTenant(tenant, user)
+            && !hasPermission(user, 'provisioning.manage',
+              await loadGroups())) {
             return send(res, 403, { error: 'Only the master administrator or this tenant\'s administrator can retry provisioning.' });
           }
           const kind = provisionRetryMatch[1];
@@ -2660,6 +2866,9 @@ export async function createHorizonServer(options = {}) {
           }
           if (!appEntitled(tenant, plans, ALL_KINDS, kind)) {
             return send(res, 403, { error: 'That app is not in this tenant\'s plan.' });
+          }
+          if (tenant.status === 'suspended') {
+            return send(res, 403, { error: `${tenant.name} is suspended. Ask the master administrator.` });
           }
           const retryBilling = effectiveBilling(tenant);
           if (!retryBilling.allowed) {
@@ -2706,7 +2915,7 @@ export async function createHorizonServer(options = {}) {
         const billingMatch = url.pathname.match(
           /^\/api\/horizon\/admin\/billing\/([^/]+)$/);
         if (billingMatch && req.method === 'PUT') {
-          if (!adminOnly()) return;
+          if (!(await requirePermission('billing.manage'))) return;
           const body = await readJson(req);
           const { error, record } = validateBillingInput(body);
           if (error) return send(res, 400, { error });
@@ -2733,13 +2942,17 @@ export async function createHorizonServer(options = {}) {
         // log, everyone else sees only their own entries.
         const visibleAudit = async () => {
           const { plans, tenant } = await tenantFromQuery();
-          const rows = (await store.getSetting('auditLog')) || [];
+          const allRows = (await store.getSetting('auditLog')) || [];
           if (isMaster(user)) {
             return { visible: url.searchParams.get('tenantId')
-              ? rows.filter((r) => r.tenantId === url.searchParams.get('tenantId'))
-              : rows };
+              ? allRows.filter((r) => r.tenantId === url.searchParams.get('tenantId'))
+              : allRows };
           }
-          if (tenant && canAdminTenant(tenant, user)) {
+          // Master invisible in audit for everyone else.
+          const hidden = await hiddenMasterIdsFor(user);
+          const rows = allRows.filter((r) => !hidden.has(r.actorId));
+          if (tenant && (canAdminTenant(tenant, user)
+            || hasPermission(user, 'audit.view', await loadGroups()))) {
             const ent = entitlementsFor(tenant, plans, ALL_KINDS);
             if (!ent.features.auditLog) {
               return { error: { code: 'not_entitled',
@@ -2794,14 +3007,20 @@ export async function createHorizonServer(options = {}) {
             return send(res, 404, { error: 'Tenant not found.' });
           }
           const users = await store.listUsers();
-          const roster = users
+          const rosterGroups = await loadGroups();
+          // Master invisible: only the master sees the master here.
+          const roster = visibleUsersFor(user, users)
             .filter((u) => isMaster(u) || tenant.memberRoles[u.id])
             .map((u) => ({ id: u.id, email: u.email,
               displayName: u.displayName, globalRole: u.role,
               tenantRole: tenantRoleOf(tenant, u),
               disabled: Boolean(u.disabled),
               emailVerified: Boolean(u.emailVerified),
-              totpEnabled: Boolean(u.totpEnabled) }));
+              totpEnabled: Boolean(u.totpEnabled),
+              groups: groupsForUser(u, rosterGroups).map((g) => g.name),
+              permissions: (canAdminTenant(tenant, user)
+                || u.id === user.id)
+                ? permissionsForUser(u, rosterGroups) : [] }));
           return send(res, 200, { tenantId: tenant.id,
             canManage: canAdminTenant(tenant, user), users: roster });
         }
