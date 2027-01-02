@@ -222,3 +222,91 @@ export function launchDecision({
       || (cloud ? 'not_started' : 'not_available_self_hosted'),
   };
 }
+
+// --- App categories (v0.11.6): every suite app belongs to exactly one
+// launcher category; Finance holds LedgerLens, Commerce NovaEcoms.
+export const APP_CATEGORIES = [
+  { id: 'security', label: 'Security' },
+  { id: 'it-operations', label: 'IT Operations' },
+  { id: 'business', label: 'Business' },
+  { id: 'commerce', label: 'Commerce' },
+  { id: 'finance', label: 'Finance' },
+  { id: 'collaboration', label: 'Collaboration' },
+];
+export const APP_CATEGORY_BY_KIND = {
+  horus: 'security',
+  nexusrmm: 'it-operations', novamdm: 'it-operations',
+  lightnas: 'it-operations', novacloud: 'it-operations',
+  horussupport: 'business', nexuscrm: 'business',
+  novaecoms: 'commerce',
+  ledgerlens: 'finance',
+  workspace: 'collaboration', novamail: 'collaboration',
+  sites: 'collaboration',
+};
+export const categoryForKind = (kind) => {
+  const id = APP_CATEGORY_BY_KIND[kind] || 'business';
+  return APP_CATEGORIES.find((c) => c.id === id)
+    || { id, label: id };
+};
+
+// --- Groups & permissions (v0.11.6): the master administrator (or a
+// groups.manage holder, within their own permissions) delegates named
+// groups; membership grants permissions server-side. The master holds
+// every permission implicitly and is never a group member.
+export const PERMISSIONS = [
+  { id: 'apps.configure', label: 'Configure suite apps' },
+  { id: 'users.manage', label: 'Manage people' },
+  { id: 'tenants.manage', label: 'Manage tenants' },
+  { id: 'plans.manage', label: 'Manage plans & entitlements' },
+  { id: 'billing.manage', label: 'Manage billing records' },
+  { id: 'provisioning.manage', label: 'Retry provisioning' },
+  { id: 'audit.view', label: 'View tenant audit log' },
+  { id: 'groups.manage', label: 'Manage groups & permissions' },
+];
+export const PERMISSION_IDS = PERMISSIONS.map((p) => p.id);
+
+export function cleanGroup(raw) {
+  if (!raw || typeof raw !== 'object' || !raw.id) return null;
+  const name = String(raw.name || '').trim().slice(0, 80);
+  if (!name) return null;
+  return {
+    id: String(raw.id).slice(0, 80),
+    name,
+    description: String(raw.description || '').trim().slice(0, 300),
+    permissions: [...new Set((Array.isArray(raw.permissions)
+      ? raw.permissions : []).filter((p) => PERMISSION_IDS.includes(p)))],
+    memberIds: [...new Set((Array.isArray(raw.memberIds)
+      ? raw.memberIds : []).map(String).slice(0, 1000))],
+    createdAt: raw.createdAt || null,
+    createdBy: raw.createdBy || null,
+    updatedAt: raw.updatedAt || null,
+  };
+}
+export const cleanGroups = (saved) => (Array.isArray(saved)
+  ? saved.map(cleanGroup).filter(Boolean) : []);
+
+export function permissionsForUser(user, groups) {
+  if (!user) return [];
+  if (isMaster(user)) return [...PERMISSION_IDS];
+  const granted = new Set();
+  for (const group of cleanGroups(groups)) {
+    if (group.memberIds.includes(user.id)) {
+      for (const p of group.permissions) granted.add(p);
+    }
+  }
+  return PERMISSION_IDS.filter((p) => granted.has(p));
+}
+export const hasPermission = (user, permission, groups) =>
+  permissionsForUser(user, groups).includes(permission);
+export const groupsForUser = (user, groups) => (user
+  ? cleanGroups(groups).filter((g) => g.memberIds.includes(user.id))
+  : []);
+
+// Master invisibility (v0.11.6): non-master people never see the
+// master administrator in rosters, member lists, or audit actors.
+// The master sees everyone, including themselves.
+export const visibleUsersFor = (viewer, users) => (isMaster(viewer)
+  ? users
+  : users.filter((u) => !isMaster(u)));
+export const masterIdsOf = (users) => new Set(
+  users.filter((u) => isMaster(u)).map((u) => u.id));

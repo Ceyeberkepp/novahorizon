@@ -62,6 +62,20 @@ docker run -d --name nova-horizon -p 3000:3000 \
 
 ## Zoho-like depth (v0.11, app contract v0.11.1)
 
+v0.11.6 groups the launcher into categories (Security, IT Operations,
+Business, Commerce, **Finance** with LedgerLens, Collaboration) on
+desktop and mobile, adds Settings **Groups & permissions** (named
+groups grant server-side permissions such as apps.configure,
+users.manage, tenants.manage, plans.manage, billing.manage,
+provisioning.manage, audit.view, groups.manage; role changes stay
+master-only and a groups manager can only grant permissions they
+hold), and makes the master administrator invisible to non-master
+people in rosters, workspace member lists, calendar creators, and
+audit actors. NovaEcoms (Commerce, enterprise) keeps honest
+not-configured provisioning/SSO states until its URL, provision path,
+and SSO secret are configured; tenant suspension blocks its launch
+and reports app-side lifecycle honestly when provisioning never
+completed. No prices are invented.
 v0.11.5 registers **LedgerLens** (finance: personal/business ledger,
 transactions, reports, CSV import/export) in the launcher and plan
 entitlements — premium and enterprise included, free excluded. Its tile
