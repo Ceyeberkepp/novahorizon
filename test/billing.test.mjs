@@ -16,7 +16,7 @@ const DAY = 24 * 3600 * 1000;
 const iso = (ms) => new Date(ms).toISOString();
 
 test('v0.11.4 billing units: lifecycle derivation, validation, usage', () => {
-  assert.equal(VERSION, '0.11.4');
+  assert.equal(VERSION, '0.11.5');
   // No record = legacy behavior: not configured, allowed, no attention.
   const legacy = effectiveBilling({ id: 'default', billing: null }, NOW);
   assert.equal(legacy.status, 'not_configured');
@@ -161,7 +161,7 @@ test('v0.11.4 billing integration: master lifecycle gates launch, note master-on
   assert.deepEqual(body.usage.workspaces,
     { used: 1, limit: 2, overLimit: false });
   assert.equal(body.usage.appsEntitled, 3);
-  assert.equal(body.usage.appsTotal, 11);
+  assert.equal(body.usage.appsTotal, 12); // v0.11.5 adds LedgerLens
   assert.equal(body.note, undefined, 'operator note hidden from tenant');
 
   // Only the master manages billing; invalid input is refused.

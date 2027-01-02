@@ -36,7 +36,7 @@ import {
   effectiveBilling, usageSummary, validateBillingInput,
 } from './billing.mjs';
 
-export const VERSION = '0.11.4';
+export const VERSION = '0.11.5';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 export const TERMS = {
@@ -66,6 +66,7 @@ export const SUITE_APPS = [
   ['nexuscrm', 'Nexus CRM'],
   ['novamdm', 'NovaMDM'],
   ['novaecoms', 'NovaEcoms'],
+  ['ledgerlens', 'LedgerLens'],
   ['novacloud', 'NovaCloud'],
   ['workspace', 'Nexus Workspace'],
   ['novamail', 'NovaMail'],

@@ -15,7 +15,7 @@ import {
   Bell, Building2, CalendarDays, ChevronDown, Cloud, CreditCard, Eye, EyeOff, FileText, FolderOpen,
   HardDrive, Headphones, Home, Lock, LogOut, Mail, MonitorSmartphone, Network, PanelLeft, Plug,
   Rocket, ScrollText, Search, Server, Settings, ShieldCheck, ShoppingBag, Trash2, UserRound, Users,
-  LayoutGrid, Menu, X,
+  LayoutGrid, Menu, X, Wallet,
 } from 'lucide-react';
 import { NOVA_HORIZON_LOGO } from './logo';
 import './horizon.css';
@@ -63,6 +63,7 @@ const TILE_ICONS: Record<string, React.ComponentType<{ size?: number }>> = {
   horus: Eye, nexusrmm: Network, horussupport: Headphones, nexuscrm: Users,
   novamdm: MonitorSmartphone, novaecoms: ShoppingBag, novacloud: Cloud,
   workspace: LayoutGrid, novamail: Mail, sites: FolderOpen, lightnas: HardDrive,
+  ledgerlens: Wallet,
 };
 
 function greeting(): string {
