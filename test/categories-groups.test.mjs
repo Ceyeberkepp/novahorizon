@@ -15,7 +15,7 @@ import {
 const read = (p) => readSync(new URL(`../${p}`, import.meta.url), 'utf8');
 
 test('v0.11.6 units: categories incl Finance/LedgerLens, groups, master invisible', () => {
-  assert.equal(VERSION, '0.11.6');
+  assert.equal(VERSION, '0.11.7');
   assert.deepEqual(APP_CATEGORIES.map((c) => c.label),
     ['Security', 'IT Operations', 'Business', 'Commerce', 'Finance',
       'Collaboration']);

@@ -62,7 +62,7 @@ docker run -d --name nova-horizon -p 3000:3000 \
 
 ## Zoho-like depth (v0.11, app contract v0.11.1)
 
-v0.11.6 groups the launcher into categories (Security, IT Operations,
+v0.11.7 renames the Nova Support tile (formerly HorusSupport) with its approved logo; app kind `horussupport` unchanged. v0.11.6 groups the launcher into categories (Security, IT Operations,
 Business, Commerce, **Finance** with LedgerLens, Collaboration) on
 desktop and mobile, adds Settings **Groups & permissions** (named
 groups grant server-side permissions such as apps.configure,
@@ -157,7 +157,7 @@ See `.env.example`. Highlights:
   Needs attention (the infrastructure console itself stays separate and
   is never a launcher tile).
 - `HORIZON_APP_<APP>_URL` — one per suite tile (Horus, NexusRMM,
-  HorusSupport, Nexus CRM, NovaMDM, Nexus Workspace, NovaMail, Nova Sites,
+  Nova Support, Nexus CRM, NovaMDM, Nexus Workspace, NovaMail, Nova Sites,
   LightNas). Tiles probe `<URL>/api/health` for real status — latency,
   HTTP status, and the app's own reported version/status when it sends
   them (a health body reporting not-ok shows degraded even on HTTP 200).

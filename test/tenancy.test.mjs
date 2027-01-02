@@ -16,7 +16,7 @@ const KINDS = ['horus', 'nexusrmm', 'horussupport', 'nexuscrm', 'novamdm',
   'ledgerlens'];
 
 test('v0.11 tenancy units: plans, no invented prices, gating order', () => {
-  assert.equal(VERSION, '0.11.6');
+  assert.equal(VERSION, '0.11.7');
   const plans = defaultPlans(KINDS);
   for (const plan of Object.values(plans)) assert.equal(plan.priceLabel, null);
   assert.equal(plans.free.apps.horus, false);
