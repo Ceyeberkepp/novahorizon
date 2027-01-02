@@ -12,13 +12,20 @@ import {
 } from '../server/tenancy.mjs';
 
 const KINDS = ['horus', 'nexusrmm', 'horussupport', 'nexuscrm', 'novamdm',
-  'novaecoms', 'novacloud', 'workspace', 'novamail', 'sites', 'lightnas'];
+  'novaecoms', 'novacloud', 'workspace', 'novamail', 'sites', 'lightnas',
+  'ledgerlens'];
 
 test('v0.11 tenancy units: plans, no invented prices, gating order', () => {
-  assert.equal(VERSION, '0.11.4');
+  assert.equal(VERSION, '0.11.5');
   const plans = defaultPlans(KINDS);
   for (const plan of Object.values(plans)) assert.equal(plan.priceLabel, null);
   assert.equal(plans.free.apps.horus, false);
+  // v0.11.5 registry: LedgerLens (finance) is a premium business app,
+  // enterprise included, free excluded; tile is honest not-configured
+  // until an admin sets its URL.
+  assert.equal(plans.free.apps.ledgerlens, false);
+  assert.equal(plans.premium.apps.ledgerlens, true);
+  assert.equal(plans.enterprise.apps.ledgerlens, true);
   assert.equal(plans.enterprise.apps.horus, true);
   // v0.11.3 registry: Cyverax Horus Shield, NexusRMM, NovaEcoms and
   // NovaCloud infrastructure are enterprise-only entitlements.

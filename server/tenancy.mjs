@@ -36,7 +36,7 @@ export function defaultPlans(allKinds) {
       id: 'premium', name: 'Premium', priceLabel: null,
       description: 'Business apps, SSO handoff, and audit log.',
       apps: apps(['workspace', 'novamail', 'sites', 'horussupport',
-        'nexuscrm', 'novamdm', 'lightnas'], allKinds),
+        'nexuscrm', 'novamdm', 'lightnas', 'ledgerlens'], allKinds),
       features: {
         ssoHandoff: true, auditLog: true, embeddedLaunch: true,
         autoProvision: true, apiAccess: false, prioritySupport: false,

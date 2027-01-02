@@ -62,6 +62,12 @@ docker run -d --name nova-horizon -p 3000:3000 \
 
 ## Zoho-like depth (v0.11, app contract v0.11.1)
 
+v0.11.5 registers **LedgerLens** (finance: personal/business ledger,
+transactions, reports, CSV import/export) in the launcher and plan
+entitlements — premium and enterprise included, free excluded. Its tile
+stays honest not-configured until an admin sets the LedgerLens URL in
+Settings (or `HORIZON_APP_LEDGERLENS_URL`); LedgerLens reports its real
+version at `/api/health`.
 v0.11.4 adds the billing lifecycle: the master administrator manages a
 per-tenant manual subscription record in **Billing** (trialing with a
 trial end date, active with a period, past due, canceled, cancel at

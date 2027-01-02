@@ -200,6 +200,7 @@
 .hz-tile-icon-lightnas { background: linear-gradient(145deg, #123a6e, #1f6fe0); }
 .hz-tile-icon-novaecoms { background: linear-gradient(145deg, #0aa67a, #1f6fe0); }
 .hz-tile-icon-novacloud { background: linear-gradient(145deg, #2f7bff, #12b5e5); }
+.hz-tile-icon-ledgerlens { background: linear-gradient(145deg, #0d9488, #4f46e5); }
 .hz-tile-text { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .hz-tile-name {
   font-size: 19px; font-weight: 650; letter-spacing: -0.01em; line-height: 1.2;
